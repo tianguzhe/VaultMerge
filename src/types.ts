@@ -1,0 +1,244 @@
+export type SourceKind =
+  | "bitwarden_json"
+  | "apple_csv"
+  | "one_password_csv"
+  | "one_password_1_pux";
+
+export interface ImportSource {
+  id: string;
+  label: string;
+  fileName: string;
+  kind: SourceKind;
+  isPrimary: boolean;
+  importedAt: string;
+  loginCount: number;
+  nonLoginCount: number;
+}
+
+export interface MaskedItemDto {
+  id: string;
+  sourceId: string;
+  sourceLabel: string;
+  sourceKind: SourceKind;
+  isFromPrimary: boolean;
+  name: string;
+  siteKey: string;
+  siteDisplay: string;
+  username: string;
+  maskedPassword: string;
+  passwordFingerprint: string | null;
+  passwordLength: number;
+  hasPassword: boolean;
+  hasTotp: boolean;
+  passkeyCount: number;
+  hasNotes: boolean;
+  notesLength: number;
+  customFieldCount: number;
+  uris: string[];
+  folderName: string | null;
+  favorite: boolean;
+  revisionDate: string | null;
+  strengthScore: number | null;
+}
+
+export interface RevealedSecretDto {
+  id: string;
+  password: string;
+  totp: string | null;
+  notes: string | null;
+}
+
+export interface ExactDuplicateGroupDto {
+  groupId: string;
+  siteKey: string;
+  siteDisplay: string;
+  username: string;
+  recommendedWinnerId: string;
+  items: MaskedItemDto[];
+}
+
+export type ConflictKind = "password_diff" | "username_alias";
+
+export interface ConflictGroupDto {
+  groupId: string;
+  conflictKind: ConflictKind;
+  siteKey: string;
+  siteDisplay: string;
+  username: string;
+  items: MaskedItemDto[];
+}
+
+export interface SiteClusterDto {
+  siteKey: string;
+  siteDisplay: string;
+  accountCount: number;
+  uniqueUsernames: number;
+  hasConflicts: boolean;
+  items: MaskedItemDto[];
+}
+
+export interface ReuseGroupDto {
+  reuseGroupId: string;
+  maskedPassword: string;
+  passwordLength: number;
+  strengthScore: number;
+  siteCount: number;
+  items: MaskedItemDto[];
+}
+
+export interface WeakPasswordDto {
+  item: MaskedItemDto;
+  score: number;
+  warning: string | null;
+  suggestions: string[];
+}
+
+export interface SecurityAuditDto {
+  reuseGroups: ReuseGroupDto[];
+  reusedItemCount: number;
+  weakItems: WeakPasswordDto[];
+  no2faHighRiskCount: number;
+}
+
+export interface VaultSnapshotDto {
+  sources: ImportSource[];
+  totalLoginItems: number;
+  nonLoginCount: number;
+  exactDuplicateGroups: ExactDuplicateGroupDto[];
+  autoMergeableRedundantCount: number;
+  conflictGroups: ConflictGroupDto[];
+  siteClusters: SiteClusterDto[];
+  audit: SecurityAuditDto;
+  canUndo: boolean;
+  undoDepth: number;
+  resolvedMergesCount: number;
+}
+
+export interface MergeActionResultDto {
+  mergedCount: number;
+  snapshot: VaultSnapshotDto;
+}
+
+export interface ExportSummaryDto {
+  outputPath: string;
+  exportedLogins: number;
+  exportedNonLogins: number;
+  exportedFolders: number;
+  permissionsRestricted: boolean;
+}
+
+export interface ConflictMergeSelection {
+  includedItemIds: string[];
+  baseItemId: string;
+  nameFromId: string;
+  usernameFromId: string;
+  passwordFromId: string;
+  totpFromId: string | null;
+  mergeMetadata: boolean;
+}
+
+export interface UpdateItemPatch {
+  name: string;
+  username: string;
+  password: string | null;
+  totp: string | null;
+  notes: string | null;
+  uris: string[];
+  folderName: string | null;
+  favorite: boolean;
+}
+
+export type ActiveTab =
+  | "overview"
+  | "import"
+  | "sync"
+  | "conflicts"
+  | "clusters"
+  | "audit";
+
+export interface TwoFactorProviderDto {
+  code: number;
+  label: string;
+  supported: boolean;
+}
+
+export interface TrashedCipherDto {
+  serverId: string;
+  name: string;
+  username: string;
+  passkeyCount: number;
+  hasPassword: boolean;
+  hasTotp: boolean;
+  deletedDate: string;
+}
+
+export interface SyncConnectionStatusDto {
+  connected: boolean;
+  serverUrl: string;
+  email: string;
+  lastSyncedAt: string | null;
+  pulledLoginCount: number;
+  orgSkippedCount: number;
+  trashedItems: TrashedCipherDto[];
+}
+
+export interface RestoreTrashResultDto {
+  restoredCount: number;
+  errors: string[];
+}
+
+export interface SyncRestoreTrashResponseDto {
+  result: RestoreTrashResultDto;
+  connection: SyncConnectionStatusDto;
+  snapshot: VaultSnapshotDto;
+}
+
+export interface LoginResponseDto {
+  status: "authenticated" | "two_factor_required";
+  twoFactorProviders: TwoFactorProviderDto[];
+  connection: SyncConnectionStatusDto;
+}
+
+export interface SyncPullResponseDto {
+  connection: SyncConnectionStatusDto;
+  snapshot: VaultSnapshotDto;
+}
+
+export interface SyncDiffItemDto {
+  localId: string | null;
+  serverId: string | null;
+  name: string;
+  siteDisplay: string;
+  username: string;
+  changes: string[];
+  beforeSummary: string | null;
+  afterSummary: string | null;
+  dataLossWarning: string | null;
+}
+
+export interface SyncDiffPlanDto {
+  serverUrl: string;
+  email: string;
+  foldersToCreate: string[];
+  creates: SyncDiffItemDto[];
+  updates: SyncDiffItemDto[];
+  trashes: SyncDiffItemDto[];
+  unchangedCount: number;
+  orgSkippedCount: number;
+  hasChanges: boolean;
+}
+
+export interface SyncWritebackResultDto {
+  backupPath: string;
+  foldersCreated: number;
+  createdCount: number;
+  updatedCount: number;
+  trashedCount: number;
+  errors: string[];
+}
+
+export interface SyncWritebackResponseDto {
+  result: SyncWritebackResultDto;
+  connection: SyncConnectionStatusDto;
+  snapshot: VaultSnapshotDto;
+}

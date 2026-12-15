@@ -1,0 +1,800 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cloud,
+  CloudDownload,
+  CloudOff,
+  CloudUpload,
+  FolderPlus,
+  HardDrive,
+  KeyRound,
+  Lock,
+  PlusCircle,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import {
+  pickBackupDirectory,
+  syncDisconnect,
+  syncExecuteWriteback,
+  syncLogin,
+  syncPreviewDiff,
+  syncPull,
+  syncRestoreTrash,
+} from "../api";
+import type {
+  SyncConnectionStatusDto,
+  SyncDiffItemDto,
+  SyncDiffPlanDto,
+  SyncWritebackResultDto,
+  TwoFactorProviderDto,
+  VaultSnapshotDto,
+} from "../types";
+
+interface SyncPanelProps {
+  connection: SyncConnectionStatusDto;
+  snapshotVersion: number;
+  onConnectionChange: (conn: SyncConnectionStatusDto) => void;
+  onSnapshotUpdate: (snap: VaultSnapshotDto) => void;
+  onNotify: (msg: string, kind?: "info" | "success" | "error") => void;
+}
+
+export function SyncPanel({
+  connection,
+  snapshotVersion,
+  onConnectionChange,
+  onSnapshotUpdate,
+  onNotify,
+}: SyncPanelProps) {
+  const [serverUrl, setServerUrl] = useState(
+    connection.serverUrl || "https://"
+  );
+  const [email, setEmail] = useState(connection.email || "");
+  const [masterPassword, setMasterPassword] = useState("");
+  const [twoFactorProviders, setTwoFactorProviders] = useState<
+    TwoFactorProviderDto[]
+  >([]);
+  const [selected2fa, setSelected2fa] = useState<number | null>(null);
+  const [twoFactorCode, setTwoFactorCode] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const [diffPlan, setDiffPlan] = useState<SyncDiffPlanDto | null>(null);
+  const [backupDir, setBackupDir] = useState<string | null>(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const [lastWriteback, setLastWriteback] =
+    useState<SyncWritebackResultDto | null>(null);
+
+  // Scrub transient login form secrets from WebView state if user leaves this view
+  useEffect(() => {
+    return () => {
+      setMasterPassword("");
+      setTwoFactorCode("");
+    };
+  }, []);
+
+  const refreshDiff = useCallback(async () => {
+    if (!connection.connected) {
+      setDiffPlan(null);
+      return;
+    }
+    try {
+      const plan = await syncPreviewDiff();
+      setDiffPlan(plan);
+      setConfirmed(false);
+    } catch (e) {
+      onNotify(`生成变更预览失败: ${String(e)}`, "error");
+    }
+  }, [connection.connected, onNotify]);
+
+  useEffect(() => {
+    if (connection.connected && connection.lastSyncedAt) {
+      void refreshDiff();
+    } else if (!connection.connected) {
+      setDiffPlan(null);
+      setLastWriteback(null);
+    }
+  }, [connection.connected, connection.lastSyncedAt, snapshotVersion, refreshDiff]);
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!serverUrl.trim() || !email.trim() || !masterPassword) {
+      onNotify("请完整填写服务器地址、邮箱和主密码", "error");
+      return;
+    }
+    setBusy(true);
+    try {
+      const resp = await syncLogin({
+        serverUrl: serverUrl.trim(),
+        email: email.trim(),
+        masterPassword,
+        twoFactorProvider: selected2fa,
+        twoFactorToken: twoFactorCode.trim() || null,
+      });
+
+      if (resp.status === "two_factor_required") {
+        setTwoFactorProviders(resp.twoFactorProviders);
+        const firstSupported = resp.twoFactorProviders.find((p) => p.supported);
+        setSelected2fa(firstSupported?.code ?? resp.twoFactorProviders[0]?.code ?? 0);
+        onNotify("该账号已开启两步验证（2FA），请输入验证码后继续登录", "info");
+        return;
+      }
+
+      // Immediately clear master password & 2FA code from WebView memory
+      setMasterPassword("");
+      setTwoFactorCode("");
+      setTwoFactorProviders([]);
+      setSelected2fa(null);
+      onConnectionChange(resp.connection);
+      onNotify("认证成功！正在拉取并本地解密个人密码库...", "success");
+
+      // Automatically pull vault right after successful authentication
+      const pulled = await syncPull();
+      onConnectionChange(pulled.connection);
+      onSnapshotUpdate(pulled.snapshot);
+      onNotify(
+        `拉取完成：${pulled.connection.pulledLoginCount} 条个人登录已解密载入工作台`,
+        "success"
+      );
+    } catch (err) {
+      onNotify(String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePull() {
+    setBusy(true);
+    try {
+      const pulled = await syncPull();
+      onConnectionChange(pulled.connection);
+      onSnapshotUpdate(pulled.snapshot);
+      setLastWriteback(null);
+      onNotify(
+        `已拉取最新云端密码库（${pulled.connection.pulledLoginCount} 条登录）`,
+        "success"
+      );
+    } catch (err) {
+      onNotify(String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDisconnect() {
+    setBusy(true);
+    try {
+      const status = await syncDisconnect();
+      onConnectionChange(status);
+      setDiffPlan(null);
+      setLastWriteback(null);
+      setMasterPassword("");
+      setTwoFactorCode("");
+      onNotify("已断开服务器连接并擦除 Rust 内存中的 Token 与对称密钥", "info");
+    } catch (err) {
+      onNotify(String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleChooseBackupDir() {
+    const dir = await pickBackupDirectory();
+    if (dir) setBackupDir(dir);
+  }
+
+  async function handleRestoreTrash(serverIds: string[]) {
+    setBusy(true);
+    try {
+      const res = await syncRestoreTrash(serverIds);
+      onConnectionChange(res.connection);
+      onSnapshotUpdate(res.snapshot);
+      if (res.result.errors.length === 0) {
+        onNotify(
+          `已从服务器回收站原样恢复 ${res.result.restoredCount} 条记录（含全部 Passkey）并重新拉取完毕`,
+          "success"
+        );
+      } else {
+        onNotify(
+          `已恢复 ${res.result.restoredCount} 条，但有 ${res.result.errors.length} 条失败: ${res.result.errors[0]}`,
+          "error"
+        );
+      }
+    } catch (err) {
+      onNotify(String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExecuteWriteback() {
+    if (!confirmed) return;
+    setBusy(true);
+    try {
+      const res = await syncExecuteWriteback(backupDir);
+      onConnectionChange(res.connection);
+      onSnapshotUpdate(res.snapshot);
+      setLastWriteback(res.result);
+      setConfirmed(false);
+      if (res.result.errors.length === 0) {
+        onNotify(
+          `安全回写完成：新增 ${res.result.createdCount}、更新 ${res.result.updatedCount}、移入回收站 ${res.result.trashedCount}`,
+          "success"
+        );
+      } else {
+        onNotify(
+          `回写完成但有 ${res.result.errors.length} 条警告，请查看下方详情`,
+          "error"
+        );
+      }
+      await refreshDiff();
+    } catch (err) {
+      onNotify(String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!connection.connected) {
+    return (
+      <div style={{ maxWidth: 620, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <Cloud size={20} color="#38bdf8" />
+            <div>
+              <div style={{ fontSize: 16, fontWeight: 600 }}>
+                连接 Bitwarden / Vaultwarden 服务器
+              </div>
+              <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                原生 Rust 客户端，自动探测 PBKDF2 / Argon2id 参数并支持两步验证（2FA）
+              </div>
+            </div>
+          </div>
+
+          <form
+            onSubmit={handleLogin}
+            style={{ display: "flex", flexDirection: "column", gap: 13 }}
+          >
+            <div className="field-row">
+              <label className="field-label" htmlFor="bw-server">
+                服务器地址（支持自托管 Vaultwarden 或官方 Bitwarden）
+              </label>
+              <input
+                id="bw-server"
+                className="input mono"
+                type="url"
+                placeholder="https://vault.example.com"
+                value={serverUrl}
+                onChange={(e) => setServerUrl(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="field-row">
+              <label className="field-label" htmlFor="bw-email">
+                账号邮箱
+              </label>
+              <input
+                id="bw-email"
+                className="input"
+                type="email"
+                placeholder="you@example.com"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="field-row">
+              <label className="field-label" htmlFor="bw-password">
+                主密码（仅用于本地派生密钥，绝不上传明文或落盘）
+              </label>
+              <input
+                id="bw-password"
+                className="input"
+                type="password"
+                placeholder="输入你的 Bitwarden 主密码"
+                value={masterPassword}
+                onChange={(e) => setMasterPassword(e.target.value)}
+                required
+              />
+            </div>
+
+            {twoFactorProviders.length > 0 && (
+              <div
+                style={{
+                  padding: 14,
+                  borderRadius: 10,
+                  background: "rgba(56, 189, 248, 0.08)",
+                  border: "1px solid rgba(56, 189, 248, 0.3)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, color: "#7dd3fc" }}>
+                  <KeyRound size={15} />
+                  需要两步验证（2FA）
+                </div>
+                <select
+                  className="input"
+                  value={selected2fa ?? 0}
+                  onChange={(e) => setSelected2fa(Number(e.target.value))}
+                >
+                  {twoFactorProviders.map((p) => (
+                    <option key={p.code} value={p.code} disabled={!p.supported}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="input mono"
+                  type="text"
+                  inputMode="numeric"
+                  placeholder="输入 6 位动态验证码"
+                  value={twoFactorCode}
+                  onChange={(e) => setTwoFactorCode(e.target.value)}
+                  autoFocus
+                />
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={busy}
+              style={{ marginTop: 4 }}
+            >
+              <CloudDownload size={15} />
+              {busy ? "正在本地派生密钥并认证..." : "登录并拉取密码库"}
+            </button>
+          </form>
+        </div>
+
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ fontSize: 13.5, fontWeight: 600, color: "#6ee7b7", display: "flex", alignItems: "center", gap: 7 }}>
+            <Lock size={14} />
+            端到端零信任安全保障
+          </div>
+          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.7 }}>
+            • 通过 <span className="mono">/identity/accounts/prelogin</span> 自动识别 PBKDF2-SHA256 与 Argon2id 参数。<br />
+            • 本地完成主密钥派生、HKDF-Expand 与 AES-256-CBC-HMAC 认证加解密；主密码派生后立即调用 <span className="mono">zeroize()</span> 擦除。<br />
+            • 仅同步个人库条目，自动保护并跳过组织（Organization）条目，防止误改共享凭据。<br />
+            • 回写服务器前<strong>强制自动落盘一份 0600 权限本地原始快照</strong>，且重复条目默认移入服务器回收站（Soft Delete）而非硬删除。
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      {/* Connection status card */}
+      <div
+        className="card"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 14,
+          flexWrap: "wrap",
+        }}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span className="pill pill-emerald">
+              <ShieldCheck size={12} /> 已安全连接
+            </span>
+            <strong className="mono" style={{ fontSize: 14 }}>
+              {connection.serverUrl}
+            </strong>
+            <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+              ({connection.email})
+            </span>
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+            已拉取个人登录 <strong>{connection.pulledLoginCount}</strong> 条
+            {connection.orgSkippedCount > 0 && (
+              <> · 已安全跳过组织条目 {connection.orgSkippedCount} 条</>
+            )}
+            {connection.lastSyncedAt && (
+              <>
+                {" "}
+                · 最近同步：
+                <span className="mono">
+                  {connection.lastSyncedAt.slice(0, 19).replace("T", " ")}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button className="btn btn-sm" onClick={handlePull} disabled={busy}>
+            <CloudDownload size={14} />
+            重新拉取云端库
+          </button>
+          <button className="btn btn-sm" onClick={refreshDiff} disabled={busy}>
+            <RefreshCw size={14} />
+            刷新差异清单
+          </button>
+          <button
+            className="btn btn-danger btn-sm"
+            onClick={handleDisconnect}
+            disabled={busy}
+          >
+            <CloudOff size={14} />
+            断开并擦除密钥
+          </button>
+        </div>
+      </div>
+
+      {/* Server Trash 1-click Restore Card */}
+      {connection.trashedItems.length > 0 && (
+        <div
+          className="card"
+          style={{
+            borderColor: "rgba(56, 189, 248, 0.35)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div>
+              <div style={{ fontSize: 14.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
+                <RotateCcw size={15} color="#38bdf8" />
+                服务器回收站可恢复条目（{connection.trashedItems.length} 条）
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
+                调用 Vaultwarden <span className="mono">/restore</span> 接口原样恢复（保留原始 UUID、Passkey 与全部字段）
+              </div>
+            </div>
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => handleRestoreTrash([])}
+              disabled={busy}
+            >
+              <RotateCcw size={13} />
+              一键恢复全部（{connection.trashedItems.length} 条）
+            </button>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220, overflowY: "auto" }}>
+            {connection.trashedItems.map((t) => (
+              <div
+                key={t.serverId}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background: "var(--bg-canvas)",
+                  border: "1px solid var(--border-subtle)",
+                  fontSize: 12.5,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                  <strong className="truncate" title={t.name}>{t.name}</strong>
+                  <span
+                    className="mono truncate"
+                    style={{ color: "var(--text-secondary)" }}
+                    title={t.username || "（无用户名）"}
+                  >
+                    {t.username || "（无用户名）"}
+                  </span>
+                  {t.passkeyCount > 0 && (
+                    <span className="pill pill-emerald">
+                      <KeyRound size={11} /> Passkey ×{t.passkeyCount}
+                    </span>
+                  )}
+                  {t.hasTotp && <span className="pill pill-emerald">2FA</span>}
+                  <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap", flexShrink: 0 }}>
+                    {t.deletedDate.slice(0, 19).replace("T", " ")}
+                  </span>
+                </div>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => handleRestoreTrash([t.serverId])}
+                  disabled={busy}
+                >
+                  恢复
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Writeback result banner */}
+      {lastWriteback && (
+        <div
+          className="card"
+          style={{
+            borderColor:
+              lastWriteback.errors.length === 0
+                ? "rgba(16, 185, 129, 0.45)"
+                : "rgba(245, 158, 11, 0.45)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          <div style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
+            <CheckCircle2 size={16} color="#10b981" />
+            回写同步已执行：新增文件夹 {lastWriteback.foldersCreated} · 新增条目{" "}
+            {lastWriteback.createdCount} · 更新条目 {lastWriteback.updatedCount} · 移入回收站{" "}
+            {lastWriteback.trashedCount}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5, wordBreak: "break-all" }}>
+            写前 0600 原始快照备份已保存至：
+            <span className="mono" style={{ color: "#7dd3fc" }}>
+              {" "}
+              {lastWriteback.backupPath}
+            </span>
+          </div>
+          {lastWriteback.errors.length > 0 && (
+            <div style={{ fontSize: 12, color: "#fda4af", display: "flex", flexDirection: "column", gap: 3 }}>
+              {lastWriteback.errors.map((err, i) => (
+                <div key={i}>• {err}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Diff preview & confirmation */}
+      {diffPlan && (
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+            <div style={{ fontSize: 15, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
+              <CloudUpload size={16} color="#38bdf8" />
+              安全回写变更差异预览
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {diffPlan.foldersToCreate.length > 0 && (
+                <span className="pill pill-primary">
+                  <FolderPlus size={11} /> +{diffPlan.foldersToCreate.length} 新文件夹
+                </span>
+              )}
+              <span className="pill pill-emerald">
+                <PlusCircle size={11} /> +{diffPlan.creates.length} 新增
+              </span>
+              <span className="pill pill-amber">
+                ~{diffPlan.updates.length} 更新
+              </span>
+              <span className="pill pill-rose">
+                <Trash2 size={11} /> {diffPlan.trashes.length} 移入回收站
+              </span>
+              <span className="pill">={diffPlan.unchangedCount} 无变化</span>
+            </div>
+          </div>
+
+          {!diffPlan.hasChanges ? (
+            <div className="empty-state" style={{ padding: "32px 12px" }}>
+              <CheckCircle2 size={32} color="#10b981" />
+              <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-primary)" }}>
+                本地工作台与云端密码库已完全一致
+              </div>
+              <div style={{ fontSize: 12.5 }}>
+                你可以在「多源导入」叠加导入 Apple / 1Password 导出文件，并在「重复与冲突」合并后再回来预览回写差异。
+              </div>
+            </div>
+          ) : (
+            <>
+              {diffPlan.foldersToCreate.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="field-label">
+                    将新建文件夹 ({diffPlan.foldersToCreate.length})
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {diffPlan.foldersToCreate.map((f) => (
+                      <span key={f} className="pill pill-primary">
+                        {f}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {diffPlan.creates.length > 0 && (
+                <DiffSection
+                  title={`新增条目 (${diffPlan.creates.length})`}
+                  badgeClass="pill-emerald"
+                  items={diffPlan.creates}
+                />
+              )}
+
+              {diffPlan.updates.length > 0 && (
+                <DiffSection
+                  title={`更新已有条目 (${diffPlan.updates.length})`}
+                  badgeClass="pill-amber"
+                  items={diffPlan.updates}
+                />
+              )}
+
+              {diffPlan.trashes.length > 0 && (
+                <DiffSection
+                  title={`移入回收站 / Soft Delete (${diffPlan.trashes.length})`}
+                  badgeClass="pill-rose"
+                  items={diffPlan.trashes}
+                />
+              )}
+
+              {/* Mandatory Pre-Sync Backup + Confirmation Bar */}
+              <div
+                style={{
+                  borderTop: "1px solid var(--border-subtle)",
+                  paddingTop: 14,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    background: "var(--bg-canvas)",
+                    border: "1px solid var(--border-subtle)",
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    <HardDrive size={15} color="#38bdf8" />
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      写前 0600 强制快照备份目录：
+                      <span className="mono" style={{ color: "var(--text-primary)" }}>
+                        {" "}
+                        {backupDir ?? "默认应用数据目录/presync-backups"}
+                      </span>
+                    </span>
+                  </div>
+                  <button
+                    className="btn btn-sm"
+                    onClick={handleChooseBackupDir}
+                    disabled={busy}
+                  >
+                    更改备份目录
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 13,
+                      color: "var(--text-primary)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={confirmed}
+                      onChange={(e) => setConfirmed(e.target.checked)}
+                    />
+                    <AlertTriangle size={14} color="#f59e0b" />
+                    我已核对以上变更清单，同意先落盘本地快照备份再安全回写服务器
+                  </label>
+
+                  <button
+                    className="btn btn-primary"
+                    disabled={busy || !confirmed}
+                    onClick={handleExecuteWriteback}
+                  >
+                    <CloudUpload size={15} />
+                    {busy ? "正在备份并加密回写..." : "确认安全回写同步"}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DiffSection({
+  title,
+  badgeClass,
+  items,
+}: {
+  title: string;
+  badgeClass: string;
+  items: SyncDiffItemDto[];
+}) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <div className="field-label">{title}</div>
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+          maxHeight: 240,
+          overflowY: "auto",
+        }}
+      >
+        {items.map((it, idx) => (
+          <div
+            key={`${it.serverId ?? it.localId ?? idx}`}
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              padding: "9px 12px",
+              borderRadius: 8,
+              background: "var(--bg-canvas)",
+              border: it.dataLossWarning
+                ? "1px solid rgba(244, 63, 94, 0.55)"
+                : "1px solid var(--border-subtle)",
+              fontSize: 12.5,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: "1 1 220px" }}>
+                <strong className="truncate" title={it.siteDisplay}>{it.siteDisplay}</strong>
+                <span className="mono truncate" style={{ color: "var(--text-secondary)" }} title={it.username || "（无用户名）"}>
+                  {it.username || "（无用户名）"}
+                </span>
+                <span className="truncate" style={{ color: "var(--text-muted)" }} title={it.name}>
+                  · {it.name}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+                {it.changes.map((c, ci) => (
+                  <span key={ci} className={`pill ${badgeClass}`}>
+                    {c}
+                  </span>
+                ))}
+              </div>
+            </div>
+            {it.beforeSummary && (
+              <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                变更前：{it.beforeSummary}
+              </div>
+            )}
+            {it.afterSummary && (
+              <div className="mono" style={{ fontSize: 11.5, color: "#7dd3fc", lineHeight: 1.5 }}>
+                变更后：{it.afterSummary}
+              </div>
+            )}
+            {it.dataLossWarning && (
+              <div style={{ fontSize: 12, color: "#fda4af", fontWeight: 600 }}>
+                ⚠️ 数据风险警示：{it.dataLossWarning}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

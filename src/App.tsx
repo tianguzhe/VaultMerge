@@ -1,0 +1,643 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Cloud,
+  Download,
+  FileUp,
+  Globe,
+  LayoutDashboard,
+  Lock,
+  Shield,
+  ShieldAlert,
+  Trash2,
+  Undo2,
+} from "lucide-react";
+import {
+  autoMergeAllDuplicates,
+  autoMergeDuplicateGroup,
+  clearSession,
+  deleteItem,
+  deleteItems,
+  exportBitwardenJson,
+  getSnapshot,
+  importVaultFiles,
+  pickExportPath,
+  removeSource,
+  resolveConflictKeepAll,
+  resolveConflictWithSelection,
+  syncGetStatus,
+  undoLastAction,
+  updateItem,
+} from "./api";
+import type {
+  ActiveTab,
+  ConflictGroupDto,
+  ConflictMergeSelection,
+  MaskedItemDto,
+  SourceKind,
+  SyncConnectionStatusDto,
+  UpdateItemPatch,
+  VaultSnapshotDto,
+} from "./types";
+import { OverviewView } from "./components/OverviewView";
+import { ImportPanel } from "./components/ImportPanel";
+import { SyncPanel } from "./components/SyncPanel";
+import { ConflictsDiffView } from "./components/ConflictsDiffView";
+import { SiteClustersView } from "./components/SiteClustersView";
+import { SecurityAuditView } from "./components/SecurityAuditView";
+import { ItemEditModal } from "./components/ItemEditModal";
+
+const EMPTY_SNAPSHOT: VaultSnapshotDto = {
+  sources: [],
+  totalLoginItems: 0,
+  nonLoginCount: 0,
+  exactDuplicateGroups: [],
+  autoMergeableRedundantCount: 0,
+  conflictGroups: [],
+  siteClusters: [],
+  audit: {
+    reuseGroups: [],
+    reusedItemCount: 0,
+    weakItems: [],
+    no2faHighRiskCount: 0,
+  },
+  canUndo: false,
+  undoDepth: 0,
+  resolvedMergesCount: 0,
+};
+
+const DISCONNECTED_SYNC: SyncConnectionStatusDto = {
+  connected: false,
+  serverUrl: "",
+  email: "",
+  lastSyncedAt: null,
+  pulledLoginCount: 0,
+  orgSkippedCount: 0,
+  trashedItems: [],
+};
+
+interface ToastState {
+  msg: string;
+  kind: "info" | "success" | "error";
+}
+
+export function App() {
+  const [tab, setTab] = useState<ActiveTab>("overview");
+  const [snapshot, setSnapshot] = useState<VaultSnapshotDto>(EMPTY_SNAPSHOT);
+  const [snapshotVersion, setSnapshotVersion] = useState(0);
+  const [syncConn, setSyncConn] =
+    useState<SyncConnectionStatusDto>(DISCONNECTED_SYNC);
+  const [editingItem, setEditingItem] = useState<MaskedItemDto | null>(null);
+  const [manualMergeIds, setManualMergeIds] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  // Derive live manualMergeGroup from current snapshot so Edit/Delete never show stale items
+  const manualMergeGroup = useMemo<ConflictGroupDto | null>(() => {
+    if (manualMergeIds.length < 2) return null;
+    const byId = new Map<string, MaskedItemDto>();
+    for (const cluster of snapshot.siteClusters) {
+      for (const item of cluster.items) {
+        byId.set(item.id, item);
+      }
+    }
+    const items = manualMergeIds
+      .map((id) => byId.get(id))
+      .filter((it): it is MaskedItemDto => Boolean(it));
+    if (items.length < 2) return null;
+    const siteDisplays = Array.from(new Set(items.map((i) => i.siteDisplay)));
+    const usernames = Array.from(
+      new Set(items.map((i) => i.username.trim() || "（无用户名）"))
+    );
+    return {
+      groupId: "manual",
+      conflictKind: "username_alias",
+      siteKey: items[0].siteKey,
+      siteDisplay:
+        siteDisplays.length === 1
+          ? `手动合并 · ${siteDisplays[0]}`
+          : `手动合并 (${siteDisplays.join(" + ")})`,
+      username: usernames.join(" / "),
+      items,
+    };
+  }, [manualMergeIds, snapshot.siteClusters]);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const applySnapshot = useCallback((next: VaultSnapshotDto) => {
+    setSnapshot(next);
+    setSnapshotVersion((v) => v + 1);
+  }, []);
+
+  const notify = useCallback(
+    (msg: string, kind: "info" | "success" | "error" = "info") => {
+      setToast({ msg, kind });
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 4500);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  useEffect(() => {
+    getSnapshot()
+      .then(applySnapshot)
+      .catch(() => {
+        // Fallback when previewed outside Tauri runtime
+      });
+    syncGetStatus()
+      .then(setSyncConn)
+      .catch(() => {});
+  }, [applySnapshot]);
+
+  const handleImportPaths = useCallback(
+    async (
+      paths: string[],
+      sourceKind: SourceKind | null,
+      isPrimary: boolean
+    ) => {
+      setBusy(true);
+      try {
+        const next = await importVaultFiles(paths, sourceKind, isPrimary);
+        applySnapshot(next);
+        notify(
+          `成功导入 ${paths.length} 个文件，当前共 ${next.totalLoginItems} 条登录与 ${next.nonLoginCount} 条非登录项`,
+          "success"
+        );
+      } catch (e) {
+        notify(String(e), "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applySnapshot, notify]
+  );
+
+  const handleRemoveSource = useCallback(
+    async (sourceId: string) => {
+      setBusy(true);
+      try {
+        const next = await removeSource(sourceId);
+        applySnapshot(next);
+        notify("已移除该数据源并重新计算查重结果", "info");
+      } catch (e) {
+        notify(String(e), "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applySnapshot, notify]
+  );
+
+  const handleAutoMergeAll = useCallback(async () => {
+    setBusy(true);
+    try {
+      const res = await autoMergeAllDuplicates();
+      applySnapshot(res.snapshot);
+      notify(
+        `已无损自动合并 ${res.mergedCount} 条完全重复项（支持随时撤销）`,
+        "success"
+      );
+    } catch (e) {
+      notify(String(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  }, [applySnapshot, notify]);
+
+  const handleAutoMergeGroup = useCallback(
+    async (groupId: string) => {
+      setBusy(true);
+      try {
+        const res = await autoMergeDuplicateGroup(groupId);
+        applySnapshot(res.snapshot);
+        notify(`已无损合并该组 ${res.mergedCount} 条重复副本`, "success");
+      } catch (e) {
+        notify(String(e), "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applySnapshot, notify]
+  );
+
+  const handleResolveWithSelection = useCallback(
+    async (groupId: string, selection: ConflictMergeSelection) => {
+      setBusy(true);
+      try {
+        const res = await resolveConflictWithSelection(groupId, selection);
+        applySnapshot(res.snapshot);
+        if (groupId === "manual") {
+          setManualMergeIds([]);
+        }
+        notify(
+          `已按最终选定字段完成合并（清理 ${res.mergedCount} 条冗余${
+            selection.mergeMetadata ? "，其余密码与 Passkey/URL 已无损归档保留" : ""
+          }）`,
+          "success"
+        );
+      } catch (e) {
+        notify(String(e), "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applySnapshot, notify]
+  );
+
+  const handleOpenManualMerge = useCallback((items: MaskedItemDto[]) => {
+    if (items.length < 2) return;
+    setManualMergeIds(items.map((i) => i.id));
+    setTab("conflicts");
+  }, []);
+
+  const handleResolveKeepAll = useCallback(
+    async (groupId: string) => {
+      setBusy(true);
+      try {
+        const next = await resolveConflictKeepAll(groupId);
+        applySnapshot(next);
+        notify("已将该冲突组标记为分别保留", "info");
+      } catch (e) {
+        notify(String(e), "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applySnapshot, notify]
+  );
+
+  const handleUndo = useCallback(async () => {
+    setBusy(true);
+    try {
+      const next = await undoLastAction();
+      applySnapshot(next);
+      notify("已撤销上一步操作", "info");
+    } catch (e) {
+      notify(String(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  }, [applySnapshot, notify]);
+
+  const handleSaveEditedItem = useCallback(
+    async (itemId: string, patch: UpdateItemPatch) => {
+      setBusy(true);
+      try {
+        const next = await updateItem(itemId, patch);
+        applySnapshot(next);
+        notify(`已更新「${patch.name}」（可随时撤销）`, "success");
+      } catch (e) {
+        notify(String(e), "error");
+        throw e;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applySnapshot, notify]
+  );
+
+  const handleDeleteItem = useCallback(
+    async (item: MaskedItemDto) => {
+      setBusy(true);
+      try {
+        const next = await deleteItem(item.id);
+        applySnapshot(next);
+        notify(
+          `已删除「${item.name}」（可点右上角「撤销」恢复；云端同步将移入回收站）`,
+          "info"
+        );
+      } catch (e) {
+        notify(String(e), "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applySnapshot, notify]
+  );
+
+  const handleDeleteItemsBatch = useCallback(
+    async (itemIds: string[], label: string) => {
+      if (itemIds.length === 0) return;
+      setBusy(true);
+      try {
+        const next = await deleteItems(itemIds);
+        applySnapshot(next);
+        notify(
+          `已删除 ${label}（共 ${itemIds.length} 条，可点右上角「撤销」一键恢复；云端同步将移入回收站）`,
+          "info"
+        );
+      } catch (e) {
+        notify(String(e), "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applySnapshot, notify]
+  );
+
+  const handleClearSession = useCallback(async () => {
+    setBusy(true);
+    try {
+      const next = await clearSession();
+      applySnapshot(next);
+      setSyncConn(DISCONNECTED_SYNC);
+      setManualMergeIds([]);
+      setEditingItem(null);
+      notify("已擦除 Rust 后端敏感内存、云端密钥并重置当前会话", "success");
+    } catch (e) {
+      notify(String(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  }, [applySnapshot, notify]);
+
+  const handleExport = useCallback(async () => {
+    const targetPath = await pickExportPath();
+    if (!targetPath) return;
+
+    setBusy(true);
+    try {
+      const summary = await exportBitwardenJson(targetPath);
+      notify(
+        `导出成功：${summary.exportedLogins} 条登录 + ${summary.exportedNonLogins} 条非登录 + ${summary.exportedFolders} 个文件夹${
+          summary.permissionsRestricted ? "（已设置 0600 权限）" : ""
+        }`,
+        "success"
+      );
+    } catch (e) {
+      notify(String(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  }, [notify]);
+
+  const totalPendingIssues =
+    snapshot.conflictGroups.length + snapshot.exactDuplicateGroups.length;
+  const totalAuditFindings =
+    snapshot.audit.reuseGroups.length + snapshot.audit.weakItems.length;
+
+  const pageTitle: Record<ActiveTab, string> = {
+    overview: "工作台概览",
+    import: "多源密码库导入",
+    sync: "云端直连同步",
+    conflicts: "重复与冲突合并",
+    clusters: "同站多账号聚合",
+    audit: "密码安全审计",
+  };
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-icon">
+            <Shield size={19} />
+          </div>
+          <div>
+            <div className="brand-title">VaultMerge</div>
+            <div className="brand-sub">离线安全合并工作台</div>
+          </div>
+        </div>
+
+        <nav className="nav-list">
+          <button
+            className={`nav-item ${tab === "overview" ? "active" : ""}`}
+            onClick={() => setTab("overview")}
+          >
+            <span className="nav-item-left">
+              <LayoutDashboard size={16} />
+              概览
+            </span>
+          </button>
+
+          <button
+            className={`nav-item ${tab === "import" ? "active" : ""}`}
+            onClick={() => setTab("import")}
+          >
+            <span className="nav-item-left">
+              <FileUp size={16} />
+              多源导入
+            </span>
+            {snapshot.sources.length > 0 && (
+              <span className="nav-badge">{snapshot.sources.length}</span>
+            )}
+          </button>
+
+          <button
+            className={`nav-item ${tab === "sync" ? "active" : ""}`}
+            onClick={() => setTab("sync")}
+          >
+            <span className="nav-item-left">
+              <Cloud size={16} />
+              云端同步
+            </span>
+            {syncConn.connected && (
+              <span
+                className="nav-badge"
+                style={{
+                  background: "rgba(16, 185, 129, 0.2)",
+                  color: "#6ee7b7",
+                }}
+              >
+                在线
+              </span>
+            )}
+          </button>
+
+          <button
+            className={`nav-item ${tab === "conflicts" ? "active" : ""}`}
+            onClick={() => setTab("conflicts")}
+          >
+            <span className="nav-item-left">
+              <AlertTriangle size={16} />
+              重复与冲突
+            </span>
+            {totalPendingIssues > 0 && (
+              <span
+                className={`nav-badge ${
+                  snapshot.conflictGroups.length > 0 ? "warn" : ""
+                }`}
+              >
+                {totalPendingIssues}
+              </span>
+            )}
+          </button>
+
+          <button
+            className={`nav-item ${tab === "clusters" ? "active" : ""}`}
+            onClick={() => setTab("clusters")}
+          >
+            <span className="nav-item-left">
+              <Globe size={16} />
+              站点聚合
+            </span>
+            {snapshot.siteClusters.length > 0 && (
+              <span className="nav-badge">{snapshot.siteClusters.length}</span>
+            )}
+          </button>
+
+          <button
+            className={`nav-item ${tab === "audit" ? "active" : ""}`}
+            onClick={() => setTab("audit")}
+          >
+            <span className="nav-item-left">
+              <ShieldAlert size={16} />
+              安全审计
+            </span>
+            {totalAuditFindings > 0 && (
+              <span className="nav-badge danger">{totalAuditFindings}</span>
+            )}
+          </button>
+        </nav>
+
+        <div className="sidebar-footer">
+          <div className="security-pill">
+            <Lock size={13} />
+            {syncConn.connected
+              ? "Rust 端到端加密连接"
+              : "Rust 零明文隔离 · 离线模式"}
+          </div>
+          {(snapshot.sources.length > 0 || syncConn.connected) && (
+            <button
+              className="btn btn-danger btn-sm"
+              onClick={handleClearSession}
+              disabled={busy}
+            >
+              <Trash2 size={13} />
+              清空内存并重置
+            </button>
+          )}
+        </div>
+      </aside>
+
+      <main className="main-area">
+        <header className="topbar">
+          <div className="topbar-title">
+            {pageTitle[tab]}
+            {snapshot.totalLoginItems > 0 && (
+              <span className="pill">
+                {snapshot.totalLoginItems} 登录
+                {snapshot.nonLoginCount > 0
+                  ? ` · ${snapshot.nonLoginCount} 非登录`
+                  : ""}
+              </span>
+            )}
+          </div>
+
+          <div className="topbar-actions">
+            {snapshot.canUndo && (
+              <button
+                className="btn btn-sm"
+                onClick={handleUndo}
+                disabled={busy}
+              >
+                <Undo2 size={14} />
+                撤销 ({snapshot.undoDepth})
+              </button>
+            )}
+
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={handleExport}
+              disabled={
+                busy ||
+                (snapshot.totalLoginItems === 0 && snapshot.nonLoginCount === 0)
+              }
+            >
+              <Download size={14} />
+              导出 Bitwarden JSON
+            </button>
+          </div>
+        </header>
+
+        <div className="content-scroll">
+          {tab === "overview" && (
+            <OverviewView
+              snapshot={snapshot}
+              onNavigate={setTab}
+              onAutoMergeAll={handleAutoMergeAll}
+              onExport={handleExport}
+              busy={busy}
+            />
+          )}
+
+          {tab === "import" && (
+            <ImportPanel
+              sources={snapshot.sources}
+              onImportPaths={handleImportPaths}
+              onRemoveSource={handleRemoveSource}
+              busy={busy}
+            />
+          )}
+
+          {tab === "sync" && (
+            <SyncPanel
+              connection={syncConn}
+              snapshotVersion={snapshotVersion}
+              onConnectionChange={setSyncConn}
+              onSnapshotUpdate={applySnapshot}
+              onNotify={notify}
+            />
+          )}
+
+          {tab === "conflicts" && (
+            <ConflictsDiffView
+              exactDuplicateGroups={snapshot.exactDuplicateGroups}
+              autoMergeableRedundantCount={snapshot.autoMergeableRedundantCount}
+              conflictGroups={snapshot.conflictGroups}
+              manualMergeGroup={manualMergeGroup}
+              onCancelManualMerge={() => setManualMergeIds([])}
+              onAutoMergeAll={handleAutoMergeAll}
+              onAutoMergeGroup={handleAutoMergeGroup}
+              onResolveWithSelection={handleResolveWithSelection}
+              onResolveKeepAll={handleResolveKeepAll}
+              onEditItem={setEditingItem}
+              onDeleteItem={handleDeleteItem}
+              onNotify={notify}
+              busy={busy}
+            />
+          )}
+
+          {tab === "clusters" && (
+            <SiteClustersView
+              clusters={snapshot.siteClusters}
+              onEditItem={setEditingItem}
+              onDeleteItem={handleDeleteItem}
+              onDeleteItemsBatch={handleDeleteItemsBatch}
+              onManualMergeItems={handleOpenManualMerge}
+              onNotify={notify}
+              busy={busy}
+            />
+          )}
+
+          {tab === "audit" && (
+            <SecurityAuditView
+              audit={snapshot.audit}
+              onEditItem={setEditingItem}
+              onDeleteItem={handleDeleteItem}
+              onNotify={notify}
+              busy={busy}
+            />
+          )}
+        </div>
+      </main>
+
+      <ItemEditModal
+        item={editingItem}
+        onClose={() => setEditingItem(null)}
+        onSave={handleSaveEditedItem}
+        onDelete={handleDeleteItem}
+        busy={busy}
+      />
+
+      {toast && (
+        <div className={`toast ${toast.kind}`}>
+          <span>{toast.msg}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;
