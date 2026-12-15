@@ -387,9 +387,28 @@ export function SiteClustersView({
                               </span>
                             )}
                             {item.passkeyCount > 0 && (
-                              <span className="pill pill-emerald" title="含 Passkey">
+                              <button
+                                type="button"
+                                className="pill pill-emerald"
+                                style={{ cursor: "pointer" }}
+                                onClick={() => onEditItem(item)}
+                                title={
+                                  (item.passkeys ?? []).length > 0
+                                    ? (item.passkeys ?? [])
+                                        .map(
+                                          (p, i) =>
+                                            `Passkey #${i + 1}: ${p.rpId || "未知域名"} · ${p.userName || "无账号"} · ID ${p.credentialIdShort}${
+                                              p.creationDate
+                                                ? ` · ${p.creationDate.slice(0, 16).replace("T", " ")}`
+                                                : ""
+                                            }`
+                                        )
+                                        .join("\n") + "\n（点击打开编辑弹窗管理或删除 Passkey）"
+                                    : "点击打开编辑弹窗管理或删除 Passkey"
+                                }
+                              >
                                 <KeyRound size={11} /> ×{item.passkeyCount}
-                              </span>
+                              </button>
                             )}
                             {item.folderName && (
                               <span className="pill" title={item.folderName}>

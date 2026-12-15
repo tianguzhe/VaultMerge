@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   CloudDownload,
   CloudOff,
@@ -15,6 +17,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Trash2,
+  Wrench,
 } from "lucide-react";
 import {
   pickBackupDirectory,
@@ -23,6 +26,7 @@ import {
   syncLogin,
   syncPreviewDiff,
   syncPull,
+  syncRepairUriChecksums,
   syncRestoreTrash,
 } from "../api";
 import type {
@@ -64,6 +68,7 @@ export function SyncPanel({
   const [diffPlan, setDiffPlan] = useState<SyncDiffPlanDto | null>(null);
   const [backupDir, setBackupDir] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
+  const [trashExpanded, setTrashExpanded] = useState(false);
   const [lastWriteback, setLastWriteback] =
     useState<SyncWritebackResultDto | null>(null);
 
@@ -202,6 +207,32 @@ export function SyncPanel({
           "error"
         );
       }
+    } catch (err) {
+      onNotify(String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRepairUriChecksums() {
+    setBusy(true);
+    try {
+      const res = await syncRepairUriChecksums(backupDir);
+      onConnectionChange(res.connection);
+      onSnapshotUpdate(res.snapshot);
+      setLastWriteback(res.result);
+      if (res.result.errors.length === 0) {
+        onNotify(
+          `已批量补齐 ${res.result.updatedCount} 条记录的云端 uriChecksum 校验，在 Bitwarden 客户端同步后即可正常显示网址`,
+          "success"
+        );
+      } else {
+        onNotify(
+          `批量修复完成（更新 ${res.result.updatedCount} 条），但有 ${res.result.errors.length} 条警告，请查看详情`,
+          "error"
+        );
+      }
+      await refreshDiff();
     } catch (err) {
       onNotify(String(err), "error");
     } finally {
@@ -431,7 +462,41 @@ export function SyncPanel({
         </div>
       </div>
 
-      {/* Server Trash 1-click Restore Card */}
+      {/* One-click batch repair for missing uriChecksum on server */}
+      {connection.missingUriChecksumCount > 0 && (
+        <div
+          className="card"
+          style={{
+            borderColor: "rgba(245, 158, 11, 0.42)",
+            background: "rgba(245, 158, 11, 0.06)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 14,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ flex: 1, minWidth: 260 }}>
+            <div style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 7, color: "#fcd34d" }}>
+              <Wrench size={15} />
+              检测到云端有 {connection.missingUriChecksumCount} 条登录缺少 URI 校验（uriChecksum）
+            </div>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4, lineHeight: 1.55 }}>
+              新版 Bitwarden 客户端需要 <span className="mono">uriChecksum</span> 才会正常显示网址（Website URI）。无需逐条重新编辑，点击右侧按钮即可一键批量补齐并自动写前 0600 备份。
+            </div>
+          </div>
+          <button
+            className="btn btn-primary btn-sm"
+            onClick={() => void handleRepairUriChecksums()}
+            disabled={busy}
+          >
+            <Wrench size={13} />
+            一键批量修复（{connection.missingUriChecksumCount} 条）
+          </button>
+        </div>
+      )}
+
+      {/* Server Trash 1-click Restore Card (Collapsed by default) */}
       {connection.trashedItems.length > 0 && (
         <div
           className="card"
@@ -439,82 +504,120 @@ export function SyncPanel({
             borderColor: "rgba(56, 189, 248, 0.35)",
             display: "flex",
             flexDirection: "column",
-            gap: 12,
+            gap: trashExpanded ? 12 : 0,
+            padding: trashExpanded ? 18 : "13px 18px",
           }}
         >
           <div
+            role="button"
+            tabIndex={0}
+            onClick={() => setTrashExpanded((v) => !v)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setTrashExpanded((v) => !v);
+              }
+            }}
             style={{
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
               gap: 12,
               flexWrap: "wrap",
+              cursor: "pointer",
+              userSelect: "none",
             }}
           >
-            <div>
-              <div style={{ fontSize: 14.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
-                <RotateCcw size={15} color="#38bdf8" />
-                服务器回收站可恢复条目（{connection.trashedItems.length} 条）
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
-                调用 Vaultwarden <span className="mono">/restore</span> 接口原样恢复（保留原始 UUID、Passkey 与全部字段）
-              </div>
-            </div>
-            <button
-              className="btn btn-primary btn-sm"
-              onClick={() => handleRestoreTrash([])}
-              disabled={busy}
-            >
-              <RotateCcw size={13} />
-              一键恢复全部（{connection.trashedItems.length} 条）
-            </button>
-          </div>
-
-          <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220, overflowY: "auto" }}>
-            {connection.trashedItems.map((t) => (
-              <div
-                key={t.serverId}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  padding: "7px 10px",
-                  borderRadius: 8,
-                  background: "var(--bg-canvas)",
-                  border: "1px solid var(--border-subtle)",
-                  fontSize: 12.5,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-                  <strong className="truncate" title={t.name}>{t.name}</strong>
-                  <span
-                    className="mono truncate"
-                    style={{ color: "var(--text-secondary)" }}
-                    title={t.username || "（无用户名）"}
-                  >
-                    {t.username || "（无用户名）"}
-                  </span>
-                  {t.passkeyCount > 0 && (
-                    <span className="pill pill-emerald">
-                      <KeyRound size={11} /> Passkey ×{t.passkeyCount}
-                    </span>
-                  )}
-                  {t.hasTotp && <span className="pill pill-emerald">2FA</span>}
-                  <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap", flexShrink: 0 }}>
-                    {t.deletedDate.slice(0, 19).replace("T", " ")}
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              {trashExpanded ? (
+                <ChevronDown size={16} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
+              ) : (
+                <ChevronRight size={16} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
+              )}
+              <div>
+                <div style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <RotateCcw size={14} color="#38bdf8" />
+                  服务器回收站可恢复条目（{connection.trashedItems.length} 条）
+                  <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--text-muted)" }}>
+                    {trashExpanded ? "点击收起" : "点击展开查看或逐条恢复"}
                   </span>
                 </div>
-                <button
-                  className="btn btn-sm"
-                  onClick={() => handleRestoreTrash([t.serverId])}
-                  disabled={busy}
-                >
-                  恢复
-                </button>
+                {trashExpanded && (
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
+                    调用 Vaultwarden <span className="mono">/restore</span> 接口原样恢复（保留原始 UUID、Passkey 与全部字段）
+                  </div>
+                )}
               </div>
-            ))}
+            </div>
+
+            <div
+              style={{ display: "flex", alignItems: "center", gap: 8 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                className="btn btn-sm"
+                onClick={() => setTrashExpanded((v) => !v)}
+              >
+                {trashExpanded ? "收起" : "展开"}
+              </button>
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => handleRestoreTrash([])}
+                disabled={busy}
+              >
+                <RotateCcw size={13} />
+                一键恢复全部（{connection.trashedItems.length} 条）
+              </button>
+            </div>
           </div>
+
+          {trashExpanded && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240, overflowY: "auto" }}>
+              {connection.trashedItems.map((t) => (
+                <div
+                  key={t.serverId}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    padding: "7px 10px",
+                    borderRadius: 8,
+                    background: "var(--bg-canvas)",
+                    border: "1px solid var(--border-subtle)",
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                    <strong className="truncate" title={t.name}>{t.name}</strong>
+                    <span
+                      className="mono truncate"
+                      style={{ color: "var(--text-secondary)" }}
+                      title={t.username || "（无用户名）"}
+                    >
+                      {t.username || "（无用户名）"}
+                    </span>
+                    {t.passkeyCount > 0 && (
+                      <span className="pill pill-emerald">
+                        <KeyRound size={11} /> Passkey ×{t.passkeyCount}
+                      </span>
+                    )}
+                    {t.hasTotp && <span className="pill pill-emerald">2FA</span>}
+                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap", flexShrink: 0 }}>
+                      {t.deletedDate.slice(0, 19).replace("T", " ")}
+                    </span>
+                  </div>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => handleRestoreTrash([t.serverId])}
+                    disabled={busy}
+                  >
+                    恢复
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

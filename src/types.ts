@@ -15,6 +15,15 @@ export interface ImportSource {
   nonLoginCount: number;
 }
 
+export interface PasskeySummaryDto {
+  credentialIdShort: string;
+  credentialFingerprint: string;
+  rpId: string | null;
+  rpName: string | null;
+  userName: string | null;
+  creationDate: string | null;
+}
+
 export interface MaskedItemDto {
   id: string;
   sourceId: string;
@@ -31,6 +40,7 @@ export interface MaskedItemDto {
   hasPassword: boolean;
   hasTotp: boolean;
   passkeyCount: number;
+  passkeys: PasskeySummaryDto[];
   hasNotes: boolean;
   notesLength: number;
   customFieldCount: number;
@@ -169,6 +179,7 @@ export interface UpdateItemPatch {
   uris: string[];
   folderName: string | null;
   favorite: boolean;
+  removePasskeyFingerprints?: string[];
 }
 
 export type ActiveTab =
@@ -203,6 +214,7 @@ export interface SyncConnectionStatusDto {
   pulledLoginCount: number;
   orgSkippedCount: number;
   trashedItems: TrashedCipherDto[];
+  missingUriChecksumCount: number;
 }
 
 export interface RestoreTrashResultDto {
@@ -263,5 +275,69 @@ export interface SyncWritebackResultDto {
 export interface SyncWritebackResponseDto {
   result: SyncWritebackResultDto;
   connection: SyncConnectionStatusDto;
+  snapshot: VaultSnapshotDto;
+}
+
+export type TotpMatchStatus =
+  | "exact_attach"
+  | "already_same"
+  | "conflict"
+  | "ambiguous"
+  | "unmatched";
+
+export interface TotpMatchCandidateDto {
+  itemId: string;
+  name: string;
+  siteDisplay: string;
+  username: string;
+  hasTotp: boolean;
+  score: number;
+  reason: string;
+}
+
+export interface TotpImportRowDto {
+  importId: string;
+  issuer: string;
+  account: string;
+  inferredDomain: string | null;
+  maskedSecret: string;
+  status: TotpMatchStatus;
+  recommendedTargetId: string | null;
+  candidates: TotpMatchCandidateDto[];
+}
+
+export interface TotpImportPreviewDto {
+  sourceLabel: string;
+  totalLines: number;
+  parsedCount: number;
+  skippedDuplicates: number;
+  skippedUnsupported: number;
+  invalidLines: number;
+  rows: TotpImportRowDto[];
+}
+
+export type TotpImportActionKind =
+  | "attach"
+  | "attach_backup"
+  | "attach_overwrite"
+  | "create_new"
+  | "skip";
+
+export interface TotpImportDecisionDto {
+  importId: string;
+  action: TotpImportActionKind;
+  targetItemId: string | null;
+}
+
+export interface TotpImportApplySummaryDto {
+  attachedCount: number;
+  backupAddedCount: number;
+  overwrittenCount: number;
+  createdCount: number;
+  skippedCount: number;
+}
+
+export interface TotpImportApplyResponseDto {
+  summary: TotpImportApplySummaryDto;
   snapshot: VaultSnapshotDto;
 }

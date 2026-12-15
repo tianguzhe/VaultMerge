@@ -3,8 +3,12 @@ import {
   Dices,
   Eye,
   EyeOff,
+  KeyRound,
   Pencil,
+  Plus,
+  RotateCcw,
   Save,
+  Scissors,
   Trash2,
   X,
 } from "lucide-react";
@@ -48,6 +52,18 @@ function generateStrongPassword(length = 20): string {
   return chars.join("");
 }
 
+function simplifyUriToOrigin(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    const origin = u.origin;
+    if (raw.trim() === origin || raw.trim() === `${origin}/`) return null;
+    return origin;
+  } catch {
+    return null;
+  }
+}
+
 export function ItemEditModal({
   item,
   onClose,
@@ -61,7 +77,8 @@ export function ItemEditModal({
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [totp, setTotp] = useState("");
-  const [urisText, setUrisText] = useState("");
+  const [uriList, setUriList] = useState<string[]>([]);
+  const [removedPasskeyFps, setRemovedPasskeyFps] = useState<string[]>([]);
   const [folderName, setFolderName] = useState("");
   const [favorite, setFavorite] = useState(false);
   const [notes, setNotes] = useState("");
@@ -73,6 +90,8 @@ export function ItemEditModal({
       setPassword("");
       setTotp("");
       setNotes("");
+      setUriList([]);
+      setRemovedPasskeyFps([]);
       setShowPassword(false);
       setConfirmDelete(false);
       return;
@@ -80,7 +99,8 @@ export function ItemEditModal({
 
     setName(item.name);
     setUsername(item.username);
-    setUrisText(item.uris.join("\n"));
+    setUriList(item.uris.length > 0 ? [...item.uris] : []);
+    setRemovedPasskeyFps([]);
     setFolderName(item.folderName ?? "");
     setFavorite(item.favorite);
     setShowPassword(false);
@@ -116,8 +136,7 @@ export function ItemEditModal({
     e.preventDefault();
     if (!item || loadingSecret) return;
 
-    const uris = urisText
-      .split("\n")
+    const uris = uriList
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
 
@@ -130,9 +149,12 @@ export function ItemEditModal({
       uris,
       folderName: folderName.trim() || null,
       favorite,
+      removePasskeyFingerprints: removedPasskeyFps,
     });
     onClose();
   }
+
+  const nonEmptyUriCount = uriList.filter((u) => u.trim().length > 0).length;
 
   async function handleDeleteClick() {
     if (!item) return;
@@ -145,12 +167,7 @@ export function ItemEditModal({
   }
 
   return (
-    <div
-      className="modal-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
-      }}
-    >
+    <div className="modal-backdrop">
       <div className="modal-panel">
         <div
           style={{
@@ -263,19 +280,278 @@ export function ItemEditModal({
               />
             </div>
 
-            <div className="field-row">
-              <label className="field-label" htmlFor="edit-uris">
-                关联网址（每行一个 URL）
-              </label>
-              <textarea
-                id="edit-uris"
-                className="input mono"
-                rows={3}
-                value={urisText}
-                onChange={(e) => setUrisText(e.target.value)}
-                placeholder="https://example.com/login"
-                style={{ resize: "vertical" }}
-              />
+            {/* Passkey Management Section — always prominently visible right under TOTP */}
+            <div className="field-row" style={{ gap: 7 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span className="field-label">Passkey 通行密钥</span>
+                  {(item.passkeys ?? []).length > 0 ? (
+                    <span className="pill pill-emerald" style={{ height: 19, fontSize: 11 }}>
+                      保留 {(item.passkeys ?? []).length - removedPasskeyFps.length} /{" "}
+                      {(item.passkeys ?? []).length}
+                    </span>
+                  ) : (
+                    <span className="pill" style={{ height: 19, fontSize: 11 }}>
+                      无
+                    </span>
+                  )}
+                </div>
+
+                {(item.passkeys ?? []).length >= 2 && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-danger"
+                    onClick={() => {
+                      const allFps = (item.passkeys ?? []).map(
+                        (p) => p.credentialFingerprint
+                      );
+                      setRemovedPasskeyFps((prev) =>
+                        prev.length === allFps.length ? [] : allFps
+                      );
+                    }}
+                    disabled={busy}
+                  >
+                    {removedPasskeyFps.length === (item.passkeys ?? []).length
+                      ? "恢复全部"
+                      : "全部标记移除"}
+                  </button>
+                )}
+              </div>
+
+              {(item.passkeys ?? []).length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {(item.passkeys ?? []).map((pk, idx) => {
+                    const markedDelete = removedPasskeyFps.includes(pk.credentialFingerprint);
+                    return (
+                      <div
+                        key={pk.credentialFingerprint}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: markedDelete
+                            ? "rgba(244, 63, 94, 0.08)"
+                            : "var(--bg-canvas)",
+                          border: markedDelete
+                            ? "1px solid rgba(244, 63, 94, 0.35)"
+                            : "1px solid var(--border-subtle)",
+                          opacity: markedDelete ? 0.65 : 1,
+                        }}
+                      >
+                        <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              #{idx + 1}
+                            </span>
+                            <KeyRound size={12} color={markedDelete ? "#f43f5e" : "#10b981"} />
+                            <span
+                              className="mono truncate"
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: 600,
+                                textDecoration: markedDelete ? "line-through" : "none",
+                              }}
+                            >
+                              {pk.rpId || pk.rpName || "未知 rpId"}
+                            </span>
+                            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              ID {pk.credentialIdShort}
+                            </span>
+                          </div>
+                          <div className="mono truncate" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                            {pk.userName || "（无 Passkey 用户名）"}
+                            {pk.creationDate
+                              ? ` · 创建于 ${pk.creationDate.slice(0, 16).replace("T", " ")}`
+                              : ""}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          className={`btn btn-xs ${markedDelete ? "" : "btn-danger"}`}
+                          onClick={() =>
+                            setRemovedPasskeyFps((prev) =>
+                              prev.includes(pk.credentialFingerprint)
+                                ? prev.filter((fp) => fp !== pk.credentialFingerprint)
+                                : [...prev, pk.credentialFingerprint]
+                            )
+                          }
+                          disabled={busy}
+                        >
+                          {markedDelete ? (
+                            <>
+                              <RotateCcw size={11} /> 恢复
+                            </>
+                          ) : (
+                            <>
+                              <Trash2 size={11} /> 删除
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="field-row" style={{ gap: 7 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span className="field-label">关联网址（Website URI）</span>
+                  <span className="pill" style={{ height: 19, fontSize: 11 }}>
+                    共 {nonEmptyUriCount} 条
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setUriList((prev) => [...prev, ""])}
+                  disabled={busy}
+                >
+                  <Plus size={12} />
+                  添加网址
+                </button>
+              </div>
+
+              {uriList.length === 0 ? (
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    border: "1px dashed var(--border-strong)",
+                    background: "var(--bg-canvas)",
+                    color: "var(--text-muted)",
+                    fontSize: 12,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <span>暂无关联网址</span>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    onClick={() => setUriList(["https://"])}
+                    disabled={busy}
+                  >
+                    <Plus size={11} />
+                    添加一条
+                  </button>
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    maxHeight: 196,
+                    overflowY: "auto",
+                    paddingRight: 2,
+                  }}
+                >
+                  {uriList.map((uri, idx) => {
+                    const simplified = simplifyUriToOrigin(uri);
+                    return (
+                      <div
+                        key={idx}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text-muted)",
+                            width: 24,
+                            textAlign: "right",
+                            flexShrink: 0,
+                          }}
+                        >
+                          #{idx + 1}
+                        </span>
+                        <input
+                          className="input input-sm mono"
+                          style={{ flex: 1, minWidth: 0 }}
+                          value={uri}
+                          title={uri}
+                          placeholder="https://example.com"
+                          onPaste={(e) => {
+                            const text = e.clipboardData.getData("text");
+                            if (text.includes("\n")) {
+                              e.preventDefault();
+                              const lines = text
+                                .split(/\r?\n/)
+                                .map((l) => l.trim())
+                                .filter((l) => l.length > 0);
+                              if (lines.length > 0) {
+                                setUriList((prev) => [
+                                  ...prev.slice(0, idx),
+                                  ...lines,
+                                  ...prev.slice(idx + 1),
+                                ]);
+                              }
+                            }
+                          }}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setUriList((prev) =>
+                              prev.map((u, i) => (i === idx ? val : u))
+                            );
+                          }}
+                        />
+                        {simplified && (
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() =>
+                              setUriList((prev) =>
+                                prev.map((u, i) => (i === idx ? simplified : u))
+                              )
+                            }
+                            title={`精简为纯域名：${simplified}`}
+                            disabled={busy}
+                          >
+                            <Scissors size={11} />
+                            精简
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-icon btn-danger"
+                          onClick={() =>
+                            setUriList((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          title="删除此网址"
+                          disabled={busy}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 12, alignItems: "end" }}>

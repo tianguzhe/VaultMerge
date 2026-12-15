@@ -180,9 +180,32 @@ export function ConflictsDiffView({
       ? items.find((i) => i.hasPassword) ?? passSrc
       : passSrc;
 
-    const finalPasskeys = sel.mergeMetadata
-      ? items.reduce((sum, i) => sum + i.passkeyCount, 0)
-      : byId(sel.baseItemId).passkeyCount;
+    const uniquePasskeyMap = new Map<string, MaskedItemDto["passkeys"][number]>();
+    const passkeySourceItems = sel.mergeMetadata ? items : [byId(sel.baseItemId)];
+    for (const it of passkeySourceItems) {
+      for (const pk of it.passkeys) {
+        if (!uniquePasskeyMap.has(pk.credentialFingerprint)) {
+          uniquePasskeyMap.set(pk.credentialFingerprint, pk);
+        }
+      }
+    }
+    const finalPasskeys =
+      uniquePasskeyMap.size > 0
+        ? uniquePasskeyMap.size
+        : sel.mergeMetadata
+        ? items.reduce((sum, i) => sum + i.passkeyCount, 0)
+        : byId(sel.baseItemId).passkeyCount;
+
+    const itemsWithPasskeys = items.filter((i) => i.passkeyCount > 0).length;
+    const allDistinctPasskeyFps = new Set(
+      items.flatMap((i) => i.passkeys.map((p) => p.credentialFingerprint))
+    );
+    const passkeyCompareState: "none" | "identical" | "different" =
+      itemsWithPasskeys < 2
+        ? "none"
+        : allDistinctPasskeyFps.size === 1
+        ? "identical"
+        : "different";
 
     const finalTotp = Boolean(
       totpSrc?.hasTotp || (sel.mergeMetadata && items.some((i) => i.hasTotp))
@@ -247,6 +270,8 @@ export function ConflictsDiffView({
       finalPasswordMasked: finalPasswordItem.maskedPassword,
       finalPasswordScore: finalPasswordItem.strengthScore,
       finalPasskeys,
+      passkeyCompareState,
+      distinctPasskeyCount: allDistinctPasskeyFps.size,
       finalTotp,
       finalUris,
       finalNotesCount,
@@ -755,6 +780,52 @@ export function ConflictsDiffView({
                     </div>
                   )}
 
+                  {finalPreview.passkeyCompareState === "identical" && (
+                    <div
+                      style={{
+                        padding: "9px 12px",
+                        borderRadius: 8,
+                        background: "rgba(16, 185, 129, 0.1)",
+                        border: "1px solid rgba(16, 185, 129, 0.38)",
+                        color: "#a7f3d0",
+                        fontSize: 12.5,
+                        lineHeight: 1.55,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <KeyRound size={15} color="#10b981" style={{ flexShrink: 0 }} />
+                      <div>
+                        <strong>Passkey 完全相同：</strong>
+                        多条记录保存的是同一把通行密钥（同一凭证 ID），合并后将自动去重为 <strong>1 个 Passkey</strong>。
+                      </div>
+                    </div>
+                  )}
+
+                  {finalPreview.passkeyCompareState === "different" && (
+                    <div
+                      style={{
+                        padding: "9px 12px",
+                        borderRadius: 8,
+                        background: "rgba(56, 189, 248, 0.1)",
+                        border: "1px solid rgba(56, 189, 248, 0.38)",
+                        color: "#bae6fd",
+                        fontSize: 12.5,
+                        lineHeight: 1.55,
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: 8,
+                      }}
+                    >
+                      <KeyRound size={15} color="#38bdf8" style={{ flexShrink: 0, marginTop: 2 }} />
+                      <div>
+                        <strong>检测到 {finalPreview.distinctPasskeyCount} 把不同的 Passkey：</strong>
+                        各条目的 Passkey 凭证 ID 不同（请核对上方卡片的 <span className="mono">rpId</span> 与创建时间）。合并默认全部保留；如果其中一把已过时，可在合并后点击条目编辑按钮单独删除旧 Passkey。
+                      </div>
+                    </div>
+                  )}
+
                   <div
                     style={{
                       display: "grid",
@@ -1128,6 +1199,44 @@ function ItemCompareCard({
           </span>
         )}
       </div>
+
+      {item.passkeys.length > 0 && (
+        <div className="field-row">
+          <span className="field-label">Passkey 详情 ({item.passkeys.length})</span>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {item.passkeys.map((pk) => (
+              <div
+                key={pk.credentialFingerprint}
+                style={{
+                  padding: "6px 8px",
+                  borderRadius: 6,
+                  background: "rgba(16, 185, 129, 0.07)",
+                  border: "1px solid rgba(16, 185, 129, 0.24)",
+                  fontSize: 11.5,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 2,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <span className="mono truncate" style={{ color: "#6ee7b7", fontWeight: 600 }} title={pk.rpId ?? ""}>
+                    {pk.rpId || pk.rpName || "未知 rpId"}
+                  </span>
+                  <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", flexShrink: 0 }}>
+                    ID {pk.credentialIdShort}
+                  </span>
+                </div>
+                <div className="mono truncate" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                  {pk.userName || "（无 Passkey 用户名）"}
+                  {pk.creationDate
+                    ? ` · ${pk.creationDate.slice(0, 16).replace("T", " ")}`
+                    : ""}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {item.uris.length > 0 && (
         <div className="field-row">

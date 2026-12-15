@@ -6,6 +6,7 @@ pub mod export;
 pub mod models;
 pub mod normalize;
 pub mod parsers;
+pub mod totp_import;
 
 use bitwarden::{
     BitwardenConnection, LoginAttemptOutcome, LoginResponseDto, RestoreTrashResultDto,
@@ -16,6 +17,7 @@ use models::{
     ConflictMergeSelectionDto, ExportSummaryDto, RevealedSecretDto, SecretString, SourceKind,
     UpdateItemPatchDto, VaultSnapshotDto,
 };
+use totp_import::{TotpImportApplySummaryDto, TotpImportDecisionDto, TotpImportPreviewDto};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -58,6 +60,13 @@ impl AppState {
 #[serde(rename_all = "camelCase")]
 pub struct MergeActionResultDto {
     pub merged_count: usize,
+    pub snapshot: VaultSnapshotDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpImportApplyResponseDto {
+    pub summary: TotpImportApplySummaryDto,
     pub snapshot: VaultSnapshotDto,
 }
 
@@ -114,6 +123,54 @@ fn import_vault_files(
         guard.add_parsed_file(pf);
     }
     Ok(guard.build_snapshot())
+}
+
+#[tauri::command]
+fn preview_totp_file(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<TotpImportPreviewDto, String> {
+    let batch = totp_import::parse_totp_file(&PathBuf::from(&path))?;
+    let mut guard = state.lock_session()?;
+    Ok(guard.stage_totp_batch(batch))
+}
+
+#[tauri::command]
+fn preview_totp_text(
+    mut content: String,
+    state: State<'_, AppState>,
+) -> Result<TotpImportPreviewDto, String> {
+    use zeroize::Zeroize;
+    let batch = totp_import::parse_totp_lines(&content, "粘贴的 otpauth:// 列表");
+    content.zeroize();
+    let mut guard = state.lock_session()?;
+    Ok(guard.stage_totp_batch(batch))
+}
+
+#[tauri::command]
+fn get_totp_import_preview(
+    state: State<'_, AppState>,
+) -> Result<Option<TotpImportPreviewDto>, String> {
+    let guard = state.lock_session()?;
+    Ok(guard.build_totp_import_preview())
+}
+
+#[tauri::command]
+fn clear_totp_import_preview(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state.lock_session()?;
+    guard.clear_pending_totp_batch();
+    Ok(())
+}
+
+#[tauri::command]
+fn apply_totp_imports(
+    decisions: Vec<TotpImportDecisionDto>,
+    state: State<'_, AppState>,
+) -> Result<TotpImportApplyResponseDto, String> {
+    let mut guard = state.lock_session()?;
+    let summary = guard.apply_totp_imports(decisions)?;
+    let snapshot = guard.build_snapshot();
+    Ok(TotpImportApplyResponseDto { summary, snapshot })
 }
 
 #[tauri::command]
@@ -424,6 +481,7 @@ async fn sync_login(
                 pulled_login_count: 0,
                 org_skipped_count: 0,
                 trashed_items: Vec::new(),
+                missing_uri_checksum_count: 0,
             },
         }),
         LoginAttemptOutcome::Authenticated(conn) => {
@@ -495,6 +553,38 @@ async fn sync_execute_writeback(
 }
 
 #[tauri::command]
+async fn sync_repair_uri_checksums(
+    backup_dir: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SyncWritebackResponseDto, String> {
+    let resolved_backup_dir = match backup_dir.filter(|s| !s.trim().is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => app
+            .path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("vaultmerge"))
+            .join("presync-backups"),
+    };
+
+    let mut conn_guard = state.sync_conn.lock().await;
+    let conn = conn_guard
+        .as_mut()
+        .ok_or_else(|| "尚未连接 Bitwarden / Vaultwarden 服务器".to_string())?;
+
+    let result =
+        bitwarden::repair_missing_uri_checksums(conn, &state.session, &resolved_backup_dir).await?;
+    let connection = conn.status_dto();
+    let snapshot = state.lock_session()?.build_snapshot();
+
+    Ok(SyncWritebackResponseDto {
+        result,
+        connection,
+        snapshot,
+    })
+}
+
+#[tauri::command]
 async fn sync_restore_trash(
     server_ids: Vec<String>,
     state: State<'_, AppState>,
@@ -529,6 +619,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             import_vault_files,
+            preview_totp_file,
+            preview_totp_text,
+            get_totp_import_preview,
+            clear_totp_import_preview,
+            apply_totp_imports,
             remove_source,
             clear_session,
             auto_merge_all_duplicates,
@@ -550,6 +645,7 @@ pub fn run() {
             sync_pull,
             sync_preview_diff,
             sync_execute_writeback,
+            sync_repair_uri_checksums,
             sync_restore_trash,
             sync_disconnect,
         ])

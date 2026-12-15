@@ -223,6 +223,18 @@ impl Drop for VaultLoginItem {
 // Masked DTOs safe to serialize across IPC to WebView
 // ============================================================================
 
+/// Non-sensitive Passkey public metadata safe to display in WebView (NEVER includes `keyValue`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeySummaryDto {
+    pub credential_id_short: String,
+    pub credential_fingerprint: String,
+    pub rp_id: Option<String>,
+    pub rp_name: Option<String>,
+    pub user_name: Option<String>,
+    pub creation_date: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaskedItemDto {
@@ -241,6 +253,7 @@ pub struct MaskedItemDto {
     pub has_password: bool,
     pub has_totp: bool,
     pub passkey_count: usize,
+    pub passkeys: Vec<PasskeySummaryDto>,
     pub has_notes: bool,
     pub notes_length: usize,
     pub custom_field_count: usize,
@@ -409,6 +422,8 @@ pub struct UpdateItemPatchDto {
     pub uris: Vec<String>,
     pub folder_name: Option<String>,
     pub favorite: bool,
+    #[serde(default)]
+    pub remove_passkey_fingerprints: Vec<String>,
 }
 
 impl fmt::Debug for UpdateItemPatchDto {

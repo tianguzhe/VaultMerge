@@ -10,7 +10,7 @@ use crate::models::{
 };
 use crate::normalize::{normalize_site, normalize_totp_secret, normalize_username};
 use crate::parsers::ParsedVaultFile;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use chrono::Utc;
 use reqwest::Client;
@@ -52,6 +52,7 @@ pub struct SyncConnectionStatusDto {
     pub pulled_login_count: usize,
     pub org_skipped_count: usize,
     pub trashed_items: Vec<TrashedCipherDto>,
+    pub missing_uri_checksum_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +274,7 @@ pub struct ServerCipherBaseline {
     pub username: String,
     pub revision_date: Option<String>,
     pub fingerprint: CipherFingerprint,
+    pub missing_uri_checksum: bool,
 }
 
 /// Active Bitwarden/Vaultwarden connection held strictly in Rust backend memory.
@@ -297,6 +299,11 @@ pub struct BitwardenConnection {
 
 impl BitwardenConnection {
     pub fn status_dto(&self) -> SyncConnectionStatusDto {
+        let missing_uri_checksum_count = self
+            .baseline_ciphers
+            .values()
+            .filter(|b| b.missing_uri_checksum)
+            .count();
         SyncConnectionStatusDto {
             connected: true,
             server_url: self.server_url.clone(),
@@ -305,6 +312,7 @@ impl BitwardenConnection {
             pulled_login_count: self.baseline_ciphers.len(),
             org_skipped_count: self.org_skipped_count,
             trashed_items: self.trashed_items.clone(),
+            missing_uri_checksum_count,
         }
     }
 }
@@ -318,6 +326,7 @@ pub fn disconnected_status() -> SyncConnectionStatusDto {
         pulled_login_count: 0,
         org_skipped_count: 0,
         trashed_items: Vec::new(),
+        missing_uri_checksum_count: 0,
     }
 }
 
@@ -1009,6 +1018,7 @@ pub fn parse_sync_response_json(
                 .map(SecretString::from);
 
             let mut uris = Vec::new();
+            let mut missing_uri_checksum = false;
             if let Some(uris_arr) = login_obj
                 .and_then(|l| get_json_ci(l, "uris"))
                 .and_then(Value::as_array)
@@ -1022,6 +1032,12 @@ pub fn parse_sync_response_json(
                         ) {
                             let trimmed_uri = dec_uri.trim();
                             if !trimmed_uri.is_empty() {
+                                let has_checksum = get_json_ci(u_obj, "urichecksum")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty());
+                                if !has_checksum {
+                                    missing_uri_checksum = true;
+                                }
                                 uris.push(LoginUri {
                                     uri: trimmed_uri.to_string(),
                                     match_type: get_json_ci(u_obj, "match").cloned(),
@@ -1029,6 +1045,25 @@ pub fn parse_sync_response_json(
                                 });
                             }
                         }
+                    }
+                }
+            }
+
+            if uris.is_empty() {
+                // Fallback for legacy single-URI login ciphers that only populate `login.uri`
+                if let Ok(Some(dec_uri)) = decrypt_opt_field(
+                    login_obj.and_then(|l| get_json_ci(l, "uri")).and_then(Value::as_str),
+                    item_key,
+                    fallback_key,
+                ) {
+                    let trimmed_uri = dec_uri.trim();
+                    if !trimmed_uri.is_empty() {
+                        missing_uri_checksum = true;
+                        uris.push(LoginUri {
+                            uri: trimmed_uri.to_string(),
+                            match_type: None,
+                            extra: Map::new(),
+                        });
                     }
                 }
             }
@@ -1114,6 +1149,7 @@ pub fn parse_sync_response_json(
                     username,
                     revision_date: item.revision_date.clone(),
                     fingerprint: CipherFingerprint::from_login(&item),
+                    missing_uri_checksum,
                 },
             );
 
@@ -1556,7 +1592,14 @@ pub async fn execute_sync_writeback(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(val) = resp.json::<Value>().await {
+                let resp_val = resp.json::<Value>().await.ok();
+                if let Some(val) = resp_val.as_ref() {
+                    if !item.uris.is_empty() && !response_has_login_uris(val) {
+                        errors.push(format!(
+                            "警告：新增条目「{}」成功，但服务端返回的 login.uris 为空，请检查服务端兼容日志",
+                            diff_item.name
+                        ));
+                    }
                     if let Some(new_id) = val
                         .as_object()
                         .and_then(|o| get_json_ci(o, "id"))
@@ -1576,6 +1619,7 @@ pub async fn execute_sync_writeback(
                                 username: item.username.clone(),
                                 revision_date: new_rev,
                                 fingerprint: CipherFingerprint::from_login(item),
+                                missing_uri_checksum: false,
                             },
                         );
                         newly_assigned_ids.push((
@@ -1638,10 +1682,17 @@ pub async fn execute_sync_writeback(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                let new_rev = resp
-                    .json::<Value>()
-                    .await
-                    .ok()
+                let resp_val = resp.json::<Value>().await.ok();
+                if let Some(val) = resp_val.as_ref() {
+                    if !item.uris.is_empty() && !response_has_login_uris(val) {
+                        errors.push(format!(
+                            "警告：更新条目「{}」成功，但服务端返回的 login.uris 为空，请检查服务端兼容日志",
+                            diff_item.name
+                        ));
+                    }
+                }
+                let new_rev = resp_val
+                    .as_ref()
                     .and_then(|v| {
                         v.as_object()
                             .and_then(|o| get_json_ci(o, "revisiondate"))
@@ -1658,6 +1709,7 @@ pub async fn execute_sync_writeback(
                         username: item.username.clone(),
                         revision_date: new_rev,
                         fingerprint: CipherFingerprint::from_login(item),
+                        missing_uri_checksum: false,
                     },
                 );
                 updated_folder_ids.push((local_id.clone(), folder_id));
@@ -1735,6 +1787,132 @@ pub async fn execute_sync_writeback(
     })
 }
 
+/// Batch-repairs all pulled personal login ciphers on the server whose `login.uris` lack
+/// `uriChecksum` (so modern Bitwarden clients display every saved Website URI cleanly).
+pub async fn repair_missing_uri_checksums(
+    conn: &mut BitwardenConnection,
+    session_mutex: &std::sync::Mutex<VaultSession>,
+    backup_dir: &Path,
+) -> Result<SyncWritebackResultDto, String> {
+    let items_to_repair: Vec<(String, VaultLoginItem)> = {
+        let guard = session_mutex
+            .lock()
+            .map_err(|_| "会话状态锁异常".to_string())?;
+        let mut out = Vec::new();
+        for login in &guard.logins {
+            if login.organization_id.is_some() || login.uris.is_empty() {
+                continue;
+            }
+            if let Some(sid) = &login.original_id {
+                if conn
+                    .baseline_ciphers
+                    .get(sid)
+                    .is_some_and(|b| b.missing_uri_checksum)
+                {
+                    out.push((sid.clone(), login.clone()));
+                }
+            }
+        }
+        out
+    };
+
+    if items_to_repair.is_empty() {
+        return Err("当前云端没有缺少 uriChecksum 的登录条目".to_string());
+    }
+
+    let backup_path = write_presync_backup_snapshot(conn, backup_dir)?;
+    let client = build_http_client()?;
+    let mut updated_count = 0usize;
+    let mut errors = Vec::new();
+
+    for (server_id, item) in &items_to_repair {
+        let folder_id = item
+            .folder_name
+            .as_deref()
+            .and_then(|fname| conn.server_folders_by_name.get(fname).cloned());
+        let last_known_rev = conn
+            .baseline_ciphers
+            .get(server_id)
+            .and_then(|b| b.revision_date.as_deref());
+
+        let payload = match build_encrypted_cipher_payload(
+            item,
+            folder_id.as_deref(),
+            &conn.sym_key,
+            conn.user_id.as_deref(),
+            Some(server_id.as_str()),
+            last_known_rev,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("加密修复条目「{}」失败: {e}", item.name));
+                continue;
+            }
+        };
+
+        let url = format!("{}/api/ciphers/{server_id}", conn.server_url);
+        match client
+            .put(&url)
+            .bearer_auth(conn.access_token.as_str())
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let resp_val = resp.json::<Value>().await.ok();
+                if let Some(val) = resp_val.as_ref() {
+                    if !response_has_login_uris(val) {
+                        errors.push(format!(
+                            "警告：修复「{}」后服务端返回的 login.uris 为空",
+                            item.name
+                        ));
+                    }
+                }
+                let new_rev = resp_val
+                    .as_ref()
+                    .and_then(|v| {
+                        v.as_object()
+                            .and_then(|o| get_json_ci(o, "revisiondate"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .or_else(|| last_known_rev.map(ToString::to_string));
+
+                conn.baseline_ciphers.insert(
+                    server_id.clone(),
+                    ServerCipherBaseline {
+                        server_id: server_id.clone(),
+                        name: item.name.clone(),
+                        site_display: item.site_display.clone(),
+                        username: item.username.clone(),
+                        revision_date: new_rev,
+                        fingerprint: CipherFingerprint::from_login(item),
+                        missing_uri_checksum: false,
+                    },
+                );
+                updated_count += 1;
+            }
+            Ok(resp) => {
+                let st = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                errors.push(format!("修复条目「{}」失败 (HTTP {st}): {txt}", item.name));
+            }
+            Err(e) => errors.push(format!("修复条目「{}」网络失败: {e}", item.name)),
+        }
+    }
+
+    conn.last_synced_at = Some(Utc::now().to_rfc3339());
+
+    Ok(SyncWritebackResultDto {
+        backup_path: backup_path.to_string_lossy().to_string(),
+        folders_created: 0,
+        created_count: 0,
+        updated_count,
+        trashed_count: 0,
+        errors,
+    })
+}
+
 pub fn build_encrypted_cipher_payload(
     item: &VaultLoginItem,
     folder_id: Option<&str>,
@@ -1772,10 +1950,23 @@ pub fn build_encrypted_cipher_payload(
     let enc_totp = enc_opt(item.totp.as_ref().map(|t| t.as_str()))?;
 
     let mut uris_json = Vec::with_capacity(item.uris.len());
+    let mut first_enc_uri: Option<String> = None;
     for u in &item.uris {
-        let enc_uri = encrypt_string(&u.uri, key).map_err(|e| e.to_string())?;
+        let trimmed = u.uri.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let enc_uri = encrypt_string(trimmed, key).map_err(|e| e.to_string())?;
+        // Official Bitwarden client computes `uriChecksum = encrypt(base64(sha256(uri)), item_key)`
+        // so modern Bitwarden Web/Desktop/Mobile clients & WASM SDK validate and render every URI.
+        let uri_sha256_b64 = STANDARD.encode(Sha256::digest(trimmed.as_bytes()));
+        let enc_uri_checksum = encrypt_string(&uri_sha256_b64, key).map_err(|e| e.to_string())?;
+        if first_enc_uri.is_none() {
+            first_enc_uri = Some(enc_uri.clone());
+        }
         uris_json.push(serde_json::json!({
             "uri": enc_uri,
+            "uriChecksum": enc_uri_checksum,
             "match": u.match_type.clone().unwrap_or(Value::Null),
         }));
     }
@@ -1845,13 +2036,18 @@ pub fn build_encrypted_cipher_payload(
     }
 
     let mut login_map = Map::new();
+    login_map.insert(
+        "uri".to_string(),
+        first_enc_uri.map(Value::String).unwrap_or(Value::Null),
+    );
     login_map.insert("uris".to_string(), Value::Array(uris_json));
     login_map.insert("username".to_string(), enc_username);
     login_map.insert("password".to_string(), enc_password);
+    login_map.insert("passwordRevisionDate".to_string(), Value::Null);
     login_map.insert("totp".to_string(), enc_totp);
-    if !fido2_json.is_empty() {
-        login_map.insert("fido2Credentials".to_string(), Value::Array(fido2_json));
-    }
+    login_map.insert("autofillOnPageLoad".to_string(), Value::Null);
+    // Always send `fido2Credentials` (including `[]`) so removing the last Passkey clears it on server
+    login_map.insert("fido2Credentials".to_string(), Value::Array(fido2_json));
 
     let mut root = Map::new();
     if let Some(sid) = server_id {
@@ -1882,15 +2078,23 @@ pub fn build_encrypted_cipher_payload(
         "reprompt".to_string(),
         Value::Number(item.reprompt.unwrap_or(0).into()),
     );
-    if !fields_json.is_empty() {
-        root.insert("fields".to_string(), Value::Array(fields_json));
-    }
+    // Always send `fields` (including `[]`) so removing custom fields clears them on server
+    root.insert("fields".to_string(), Value::Array(fields_json));
     if !history_json.is_empty() {
         root.insert("passwordHistory".to_string(), Value::Array(history_json));
     }
     root.insert("login".to_string(), Value::Object(login_map));
 
     Ok(Value::Object(root))
+}
+
+fn response_has_login_uris(resp: &Value) -> bool {
+    resp.as_object()
+        .and_then(|o| get_json_ci(o, "login"))
+        .and_then(Value::as_object)
+        .and_then(|l| get_json_ci(l, "uris"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
 }
 
 #[cfg(test)]
@@ -1953,6 +2157,7 @@ mod tests {
                     username: l.username.clone(),
                     revision_date: Some("2026-01-01T00:00:00.000Z".to_string()),
                     fingerprint: CipherFingerprint::from_login(l),
+                    missing_uri_checksum: false,
                 },
             );
         }
@@ -2138,5 +2343,63 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
         assert_eq!(legacy.site_display, "example.org");
         assert_eq!(legacy.username, "bob");
         assert_eq!(legacy.password.as_str(), "LegacyPass!999");
+    }
+
+    #[test]
+    fn test_encrypted_cipher_payload_includes_valid_uri_checksum_and_legacy_uri() {
+        let user_key = make_test_sym_key();
+        let bw_json = r#"{
+            "encrypted": false,
+            "folders": [],
+            "items": [{
+                "id": "gh-1",
+                "type": 1,
+                "name": "GitHub",
+                "login": {
+                    "uris": [{ "uri": "https://github.com/login" }],
+                    "username": "alice@example.com",
+                    "password": "StrongPassword!123",
+                    "totp": "otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP"
+                }
+            }]
+        }"#;
+        let parsed = parse_bitwarden_json_str(bw_json, "s1", "bw.json", true).unwrap();
+        let item = &parsed.logins[0];
+
+        let payload = build_encrypted_cipher_payload(
+            item,
+            None,
+            &user_key,
+            Some("user-1"),
+            Some("gh-1"),
+            None,
+        )
+        .unwrap();
+
+        let wrapped_key = payload["key"].as_str().unwrap();
+        let item_key = decrypt_user_symmetric_key(wrapped_key, &user_key).unwrap();
+
+        // Both top-level `login.uri` and `login.uris[0]` must decrypt cleanly with valid uriChecksum
+        let enc_top_uri = payload["login"]["uri"].as_str().unwrap();
+        assert_eq!(
+            decrypt_string(enc_top_uri, &item_key).unwrap(),
+            "https://github.com/login"
+        );
+
+        let uris_arr = payload["login"]["uris"].as_array().unwrap();
+        assert_eq!(uris_arr.len(), 1);
+        assert_eq!(
+            decrypt_string(uris_arr[0]["uri"].as_str().unwrap(), &item_key).unwrap(),
+            "https://github.com/login"
+        );
+        let expected_b64 = STANDARD.encode(Sha256::digest(b"https://github.com/login"));
+        assert_eq!(
+            decrypt_string(uris_arr[0]["uriChecksum"].as_str().unwrap(), &item_key).unwrap(),
+            expected_b64
+        );
+        assert!(uris_arr[0]["match"].is_null());
+        assert!(response_has_login_uris(&payload));
+        // Even when item has 0 Passkeys, `fido2Credentials` must be explicitly `[]` so deletions sync
+        assert_eq!(payload["login"]["fido2Credentials"], serde_json::json!([]));
     }
 }

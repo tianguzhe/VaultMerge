@@ -10,15 +10,17 @@
 - **安全查看与剪贴板保护**：前端默认只接收脱敏 DTO 与会话内随机加盐指纹；单条明文按需临时查看（20 秒自动隐藏）；复制由 Rust 侧直接写入剪贴板，30 秒后校验内容未变再自动清空。
 - **最小权限落盘**：导出的 Bitwarden JSON 与同步前自动备份快照在 Unix 下创建即设 `0600` 权限。
 
-### 2. 多源无损导入与 PSL 域名归一化
+### 2. 多源无损导入、Aegis TOTP 批量补齐与 PSL 域名归一化
 - 支持 **Bitwarden 未加密 `.json`**（完整保留非登录条目、Passkey `fido2Credentials`、`passwordHistory`、自定义字段与未知扩展字段）、**Apple 密码 `.csv`**、**1Password `.csv` / `.1pux`**。
+- 支持 **Aegis / `otpauth://totp` 纯文本 `.txt` 批量导入**：路径直通 Rust 零明文解析，按 `issuer → 域名` 与账号名智能匹配已有登录条目一键补齐 2FA，冲突不覆盖（支持保存为「备用 TOTP」或归档覆盖），支持全库搜索绑定与单步撤销。
 - 基于公共后缀列表（PSL）提取注册主域，正确区分 `.co.uk` / `foo.github.io` vs `bar.github.io`，保留 `IP:port`、`localhost:port`、非标准端口与 `androidapp://` URI。
 
-### 3. 最大程度无损合并与逐字段自由裁决
+### 3. 最大程度无损合并、Passkey 管理与逐字段自由裁决
 - **完全重复一键合并**：同站同号同密码且 2FA 无冲突条目一键无损去重（优先级：Passkey > TOTP > 备注 > 文件夹 > 主库 > 最新修改时间）。
 - **逐字段自由组合合并**：针对同站不同密码、纯 Passkey + 密码、双登录名（用户名/邮箱）、同站同 2FA、无用户名改密残缺条目，支持自由挑选每条的「名称 / 登录名 / 密码 / 2FA」，单卡勾选「参与合并 / 保持独立」，实时展示最终合并数据预览与密码不一致提醒。
+- **Passkey 详情比对与单把管理**：安全展示 Passkey 公开元数据（`rpId`、用户名、创建时间与脱敏凭证短号，私钥 `keyValue` 永不出库），合并页自动识别是否同一把 Passkey，编辑弹窗支持逐把移除冗余 Passkey。
 - **无损归档**：自动合并全部 Passkey、URI、备注、自定义字段，将未选中的旧密码归档进 `passwordHistory`，不同登录名保存为「备用登录名」，不同 2FA 保存为隐藏字段「备用 TOTP」。
-- **完整编辑 / 整站删除 / 撤销**：支持行内编辑（含 20 位强密码生成）、单条/整站/批量删除、手动勾选任意条目合并以及最多 30 步撤销。
+- **完整编辑 / 整站删除 / 撤销**：支持结构化逐条 URL 编辑（含超长 OAuth 网址一键精简域名）、20 位强密码生成、单条/整站/批量删除、跨站手动勾选合并以及最多 30 步撤销。
 
 ### 4. Watchtower 安全瞭望台
 - **安全健康总分（0–100）**：综合评估泄露密码、跨站复用、弱密码、未开 2FA 与不安全 HTTP 网址，点击五大维度卡片直达对应清单。
@@ -29,8 +31,8 @@
 - **不安全 HTTP 检测与一键升级 HTTPS**：自动识别公网明文 `http://` 网址（排除 `localhost`、局域网 RFC1918、Tailscale/CGNAT 与 IPv6 内网），支持单条或全部一键原子升级为 `https://`（自动剥离 `:80` 并去重，支持撤销）。
 
 ### 5. 原生 Bitwarden / Vaultwarden 云端直连同步
-- 可配置任意自托管 Vaultwarden 或官方 Bitwarden 服务器地址，自动 `/identity/accounts/prelogin` 探测 `PBKDF2-SHA256` / `Argon2id` 参数，支持 **2FA 两步验证**与现代单条目独立密钥（`cipher.key`）及 Vaultwarden 1.37+ `encryptedFor` 协议。
-- **写前安全护栏**：字段级 Before → After Diff 预览 + 数据减少警示 + 写前强制落盘 `0600` 本地原始快照 + 冗余条目默认走回收站（Soft Delete）+ 写入失败自动中止回收站步骤 + 支持一键从服务器回收站原样恢复（`/restore`）。
+- 可配置任意自托管 Vaultwarden 或官方 Bitwarden 服务器地址，自动 `/identity/accounts/prelogin` 探测 `PBKDF2-SHA256` / `Argon2id` 参数，支持 **2FA 两步验证**、现代单条目独立密钥（`cipher.key`）、Vaultwarden 1.37+ `encryptedFor` 及官方 `uriChecksum` 校验协议（内置缺失 `uriChecksum` 一键批量修复）。
+- **写前安全护栏**：字段级 Before → After Diff 预览 + 数据减少警示 + 写前强制落盘 `0600` 本地原始快照 + 冗余条目默认走回收站（Soft Delete）+ 写入失败自动中止回收站步骤 + 默认折叠的服务器回收站一键恢复（`/restore`）。
 
 ## 本地开发
 

@@ -2,14 +2,18 @@ use crate::breach;
 use crate::models::{
     BreachedPasswordDto, ConflictGroupDto, ConflictKind, ConflictMergeSelectionDto, CustomField,
     ExactDuplicateGroupDto, FolderRecord, ImportSource, LoginUri, MaskedItemDto,
-    Missing2faItemDto, NonLoginItem, PasswordHistoryEntry, RevealedSecretDto, ReuseGroupDto,
-    SecretString, SecurityAuditDto, SiteClusterDto, UnsecuredSiteDto, UpdateItemPatchDto,
-    VaultLoginItem, VaultSnapshotDto, WeakPasswordDto,
+    Missing2faItemDto, NonLoginItem, PasskeySummaryDto, PasswordHistoryEntry, RevealedSecretDto,
+    ReuseGroupDto, SecretString, SecurityAuditDto, SiteClusterDto, SourceKind, UnsecuredSiteDto,
+    UpdateItemPatchDto, VaultLoginItem, VaultSnapshotDto, WeakPasswordDto,
 };
 use crate::normalize::{
     canonical_uri_key, normalize_site, normalize_totp_secret, normalize_username,
 };
 use crate::parsers::ParsedVaultFile;
+use crate::totp_import::{
+    self, ParsedTotpBatch, TotpImportActionKind, TotpImportApplySummaryDto, TotpImportDecisionDto,
+    TotpImportPreviewDto,
+};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -39,6 +43,7 @@ pub struct VaultSession {
     breach_checked_tokens: HashSet<String>,
     breach_checked_at: Option<String>,
     checked_unique_passwords: usize,
+    pending_totp_batch: Option<ParsedTotpBatch>,
 }
 
 impl Default for VaultSession {
@@ -69,6 +74,7 @@ impl VaultSession {
             breach_checked_tokens: HashSet::new(),
             breach_checked_at: None,
             checked_unique_passwords: 0,
+            pending_totp_batch: None,
         }
     }
 
@@ -86,8 +92,219 @@ impl VaultSession {
         self.breach_checked_tokens.clear();
         self.breach_checked_at = None;
         self.checked_unique_passwords = 0;
+        self.pending_totp_batch = None;
         self.session_salt.zeroize();
         self.session_salt = generate_session_salt();
+    }
+
+    /// Stages a parsed `otpauth://` TOTP batch in Rust backend memory and returns a masked preview.
+    pub fn stage_totp_batch(&mut self, batch: ParsedTotpBatch) -> TotpImportPreviewDto {
+        self.pending_totp_batch = Some(batch);
+        self.build_totp_import_preview()
+            .expect("pending_totp_batch was just set")
+    }
+
+    /// Builds a fresh masked preview for the currently staged TOTP batch against latest logins.
+    pub fn build_totp_import_preview(&self) -> Option<TotpImportPreviewDto> {
+        let batch = self.pending_totp_batch.as_ref()?;
+        Some(totp_import::build_totp_preview(
+            &batch.source_label,
+            batch.total_lines,
+            batch.skipped_duplicates,
+            batch.skipped_unsupported,
+            batch.invalid_lines,
+            &batch.entries,
+            &self.logins,
+        ))
+    }
+
+    /// Drops any staged pending TOTP batch (zeroizing all `SecretString` URIs & secrets).
+    pub fn clear_pending_totp_batch(&mut self) {
+        self.pending_totp_batch = None;
+    }
+
+    /// Atomically applies user decisions for the staged TOTP batch under a single undo checkpoint.
+    /// Existing TOTP secrets are never silently lost (overwrites archive old secret to `备用 TOTP`).
+    pub fn apply_totp_imports(
+        &mut self,
+        decisions: Vec<TotpImportDecisionDto>,
+    ) -> Result<TotpImportApplySummaryDto, String> {
+        let Some(batch) = self.pending_totp_batch.take() else {
+            return Err("当前没有待应用的 TOTP 导入批次".to_string());
+        };
+
+        let entry_by_id: HashMap<&str, &totp_import::PendingTotpImport> = batch
+            .entries
+            .iter()
+            .map(|e| (e.id.as_str(), e))
+            .collect();
+
+        // Check whether any non-skip action will actually mutate the vault before pushing undo
+        let mut will_mutate = false;
+        for d in &decisions {
+            if d.action != TotpImportActionKind::Skip && entry_by_id.contains_key(d.import_id.as_str())
+            {
+                will_mutate = true;
+                break;
+            }
+        }
+        if will_mutate {
+            self.push_checkpoint();
+        }
+
+        let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut summary = TotpImportApplySummaryDto {
+            attached_count: 0,
+            backup_added_count: 0,
+            overwritten_count: 0,
+            created_count: 0,
+            skipped_count: 0,
+        };
+
+        let mut new_items: Vec<VaultLoginItem> = Vec::new();
+        let mut new_source_id: Option<String> = None;
+        let mut processed_ids: HashSet<String> = HashSet::new();
+
+        for d in decisions {
+            if !processed_ids.insert(d.import_id.clone()) {
+                continue;
+            }
+            let Some(entry) = entry_by_id.get(d.import_id.as_str()).copied() else {
+                continue;
+            };
+
+            match d.action {
+                TotpImportActionKind::Skip => {
+                    summary.skipped_count += 1;
+                }
+                TotpImportActionKind::Attach
+                | TotpImportActionKind::AttachBackup
+                | TotpImportActionKind::AttachOverwrite => {
+                    let Some(target_id) = d.target_item_id.as_deref() else {
+                        summary.skipped_count += 1;
+                        continue;
+                    };
+                    let Some(item) = self.logins.iter_mut().find(|l| l.id == target_id) else {
+                        summary.skipped_count += 1;
+                        continue;
+                    };
+
+                    let same_secret = item
+                        .normalized_totp_secret
+                        .as_ref()
+                        .is_some_and(|s| s.as_str() == entry.normalized_secret.as_str());
+
+                    if item.totp.is_none() {
+                        item.totp = Some(entry.raw_uri.clone());
+                        item.normalized_totp_secret = Some(entry.normalized_secret.clone());
+                        item.revision_date = Some(now_iso.clone());
+                        summary.attached_count += 1;
+                    } else if same_secret {
+                        // Upgrade bare Base32 to full otpauth:// URI if applicable
+                        let cur_is_otpauth = item
+                            .totp
+                            .as_ref()
+                            .is_some_and(|t| t.as_str().to_ascii_lowercase().starts_with("otpauth://"));
+                        if !cur_is_otpauth {
+                            item.totp = Some(entry.raw_uri.clone());
+                            item.revision_date = Some(now_iso.clone());
+                            summary.attached_count += 1;
+                        } else {
+                            summary.skipped_count += 1;
+                        }
+                    } else if d.action == TotpImportActionKind::AttachOverwrite {
+                        // Archive previous TOTP into hidden custom field "备用 TOTP" before replacing
+                        if let Some(prev_totp) = item.totp.clone() {
+                            append_backup_totp_field(item, prev_totp);
+                        }
+                        item.totp = Some(entry.raw_uri.clone());
+                        item.normalized_totp_secret = Some(entry.normalized_secret.clone());
+                        item.revision_date = Some(now_iso.clone());
+                        summary.overwritten_count += 1;
+                    } else {
+                        // AttachBackup (or Attach when target already has a differing TOTP): safe non-destructive backup
+                        append_backup_totp_field(item, entry.raw_uri.clone());
+                        item.revision_date = Some(now_iso.clone());
+                        summary.backup_added_count += 1;
+                    }
+                }
+                TotpImportActionKind::CreateNew => {
+                    let sid = new_source_id
+                        .get_or_insert_with(|| Uuid::new_v4().to_string())
+                        .clone();
+                    let name = if !entry.issuer.is_empty() {
+                        entry.issuer.clone()
+                    } else if !entry.account.is_empty() {
+                        entry.account.clone()
+                    } else {
+                        "未命名 2FA 条目".to_string()
+                    };
+                    let uris = entry
+                        .inferred_domains
+                        .first()
+                        .map(|d| {
+                            vec![LoginUri {
+                                uri: format!("https://{d}"),
+                                match_type: None,
+                                extra: serde_json::Map::new(),
+                            }]
+                        })
+                        .unwrap_or_default();
+                    let (site_key, site_display) = normalize_site(&uris, &name);
+                    let username = entry.account.clone();
+                    let normalized_username = normalize_username(&username);
+
+                    new_items.push(VaultLoginItem {
+                        id: Uuid::new_v4().to_string(),
+                        original_id: None,
+                        source_id: sid,
+                        source_kind: SourceKind::BitwardenJson,
+                        is_from_primary: false,
+                        name,
+                        site_key,
+                        site_display,
+                        username,
+                        normalized_username,
+                        password: SecretString::from(String::new()),
+                        totp: Some(entry.raw_uri.clone()),
+                        normalized_totp_secret: Some(entry.normalized_secret.clone()),
+                        uris,
+                        notes: None,
+                        folder_id: None,
+                        folder_name: None,
+                        favorite: false,
+                        reprompt: None,
+                        organization_id: None,
+                        collection_ids: None,
+                        fields: Vec::new(),
+                        fido2_credentials: Vec::new(),
+                        password_history: Vec::new(),
+                        creation_date: Some(now_iso.clone()),
+                        revision_date: Some(now_iso.clone()),
+                        raw_extra: serde_json::Map::new(),
+                        raw_login_extra: serde_json::Map::new(),
+                    });
+                    summary.created_count += 1;
+                }
+            }
+        }
+
+        if let (Some(sid), false) = (new_source_id, new_items.is_empty()) {
+            let count = new_items.len();
+            self.sources.push(ImportSource {
+                id: sid,
+                label: format!("TOTP 批量导入 · {}", batch.source_label),
+                file_name: batch.source_label,
+                kind: SourceKind::BitwardenJson,
+                is_primary: false,
+                imported_at: now_iso,
+                login_count: count,
+                non_login_count: 0,
+            });
+            self.logins.extend(new_items);
+        }
+
+        Ok(summary)
     }
 
     /// Builds deduplicated `(salted_token, sha1_upper_hex)` candidates for HIBP k-Anonymity check,
@@ -325,6 +542,18 @@ impl VaultSession {
         }
 
         item.favorite = patch.favorite;
+        if !patch.remove_passkey_fingerprints.is_empty() {
+            let to_remove: HashSet<&str> = patch
+                .remove_passkey_fingerprints
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let salt = self.session_salt;
+            item.fido2_credentials.retain(|cred| {
+                let fp = salted_token_with_salt(&salt, &cred.credential_id);
+                !to_remove.contains(&fp[..16])
+            });
+        }
         item.revision_date = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
 
         let (site_key, site_display) = normalize_site(&item.uris, &item.name);
@@ -706,7 +935,22 @@ impl VaultSession {
                 } else {
                     Some(self.salted_password_token(item.password.as_str())[..16].to_string())
                 };
-                to_masked_dto(item, label, score, pwd_fp)
+                let passkeys: Vec<PasskeySummaryDto> = item
+                    .fido2_credentials
+                    .iter()
+                    .map(|c| {
+                        let fp = self.salted_password_token(&c.credential_id)[..16].to_string();
+                        PasskeySummaryDto {
+                            credential_id_short: shorten_credential_id(&c.credential_id),
+                            credential_fingerprint: fp,
+                            rp_id: c.rp_id.clone(),
+                            rp_name: c.rp_name.clone(),
+                            user_name: c.user_name.clone(),
+                            creation_date: c.creation_date.clone(),
+                        }
+                    })
+                    .collect();
+                to_masked_dto(item, label, score, pwd_fp, passkeys)
             })
             .collect();
 
@@ -1205,11 +1449,44 @@ impl VaultSession {
     }
 
     fn salted_password_token(&self, password: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(self.session_salt);
-        hasher.update(password.as_bytes());
-        let digest = hasher.finalize();
-        hex_encode(&digest)
+        salted_token_with_salt(&self.session_salt, password)
+    }
+}
+
+fn salted_token_with_salt(salt: &[u8; 32], value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    hex_encode(&digest)
+}
+
+fn shorten_credential_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 12 {
+        return trimmed.to_string();
+    }
+    let head: String = chars.iter().take(6).collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+fn append_backup_totp_field(item: &mut VaultLoginItem, secret_uri: SecretString) {
+    let already_exists = item.fields.iter().any(|f| {
+        f.name.as_deref() == Some("备用 TOTP")
+            && f.value
+                .as_ref()
+                .is_some_and(|v| v.as_str() == secret_uri.as_str())
+    });
+    if !already_exists {
+        item.fields.push(CustomField {
+            name: Some("备用 TOTP".to_string()),
+            value: Some(secret_uri),
+            field_type: 1,
+            linked_id: None,
+            extra: serde_json::Map::new(),
+        });
     }
 }
 
@@ -1879,6 +2156,7 @@ fn to_masked_dto(
     source_label: &str,
     strength_score: Option<u8>,
     password_fingerprint: Option<String>,
+    passkeys: Vec<PasskeySummaryDto>,
 ) -> MaskedItemDto {
     MaskedItemDto {
         id: item.id.clone(),
@@ -1896,6 +2174,7 @@ fn to_masked_dto(
         has_password: !item.password.is_empty(),
         has_totp: item.totp.is_some(),
         passkey_count: item.fido2_credentials.len(),
+        passkeys,
         has_notes: item.notes.as_ref().is_some_and(|n| !n.is_empty()),
         notes_length: item.notes.as_ref().map(|n| n.char_len()).unwrap_or(0),
         custom_field_count: item.fields.len(),
@@ -2352,6 +2631,7 @@ GitHub,https://github.com,alice,OldWeakPass1,Initial note,\n";
                     ],
                     folder_name: Some("Engineering".to_string()),
                     favorite: true,
+                    remove_passkey_fingerprints: Vec::new(),
                 },
             )
             .unwrap();
@@ -2833,6 +3113,7 @@ Local,http://localhost:3000,dev,X9!vQ2#mK8$pL5&rT7*wB,,\n";
                     uris: vec!["https://example.com/login".to_string()],
                     folder_name: None,
                     favorite: false,
+                    remove_passkey_fingerprints: Vec::new(),
                 },
             )
             .unwrap();
@@ -2842,5 +3123,216 @@ Local,http://localhost:3000,dev,X9!vQ2#mK8$pL5&rT7*wB,,\n";
         session.clear();
         assert!(!session.apply_breach_results(epoch, HashMap::new(), HashSet::new()));
         assert!(session.build_snapshot().audit.breach_checked_at.is_none());
+    }
+
+    #[test]
+    fn test_aegis_totp_batch_import_smart_match_apply_and_undo() {
+        let bw_json = r#"{
+            "encrypted": false,
+            "folders": [],
+            "items": [
+                {
+                    "id": "gh-1",
+                    "type": 1,
+                    "name": "GitHub",
+                    "login": {
+                        "uris": [{ "uri": "https://github.com/login" }],
+                        "username": "alice@gmail.com",
+                        "password": "StrongPassword!11"
+                    }
+                },
+                {
+                    "id": "cf-1",
+                    "type": 1,
+                    "name": "Cloudflare",
+                    "login": {
+                        "uris": [{ "uri": "https://dash.cloudflare.com" }],
+                        "username": "ops@example.com",
+                        "password": "StrongPassword!22",
+                        "totp": "otpauth://totp/Cloudflare:ops@example.com?secret=MFRGGZDFMZTWQ2LK&issuer=Cloudflare"
+                    }
+                },
+                {
+                    "id": "aws-1",
+                    "type": 1,
+                    "name": "AWS Console",
+                    "login": {
+                        "uris": [{ "uri": "https://console.aws.amazon.com" }],
+                        "username": "admin@example.com",
+                        "password": "StrongPassword!33",
+                        "totp": "OLDSECRET2345678"
+                    }
+                }
+            ]
+        }"#;
+
+        let mut session = VaultSession::new();
+        session.add_parsed_file(
+            parse_bitwarden_json_str(bw_json, "s1", "bw.json", true).unwrap(),
+        );
+
+        let aegis_txt = "\
+otpauth://totp/GitHub:alice%40gmail.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub\n\
+otpauth://totp/Cloudflare:ops%40example.com?secret=MFRGGZDFMZTWQ2LK&issuer=Cloudflare\n\
+otpauth://totp/AWS:admin%40example.com?secret=NBSWY3DPEB3W64TM&issuer=Amazon%20Web%20Services\n\
+otpauth://totp/UnknownService:bob?secret=KRSXG5CTMVRXEZLU&issuer=UnknownService\n";
+
+        let batch = totp_import::parse_totp_lines(aegis_txt, "aegis.txt");
+        let preview = session.stage_totp_batch(batch);
+        assert_eq!(preview.parsed_count, 4);
+
+        let gh_row = preview.rows.iter().find(|r| r.issuer == "GitHub").unwrap();
+        assert_eq!(gh_row.status, totp_import::TotpMatchStatus::ExactAttach);
+        let cf_row = preview.rows.iter().find(|r| r.issuer == "Cloudflare").unwrap();
+        assert_eq!(cf_row.status, totp_import::TotpMatchStatus::AlreadySame);
+        let aws_row = preview
+            .rows
+            .iter()
+            .find(|r| r.issuer == "Amazon Web Services")
+            .unwrap();
+        assert_eq!(aws_row.status, totp_import::TotpMatchStatus::Conflict);
+        let unk_row = preview
+            .rows
+            .iter()
+            .find(|r| r.issuer == "UnknownService")
+            .unwrap();
+        assert_eq!(unk_row.status, totp_import::TotpMatchStatus::Unmatched);
+
+        let summary = session
+            .apply_totp_imports(vec![
+                TotpImportDecisionDto {
+                    import_id: gh_row.import_id.clone(),
+                    action: TotpImportActionKind::Attach,
+                    target_item_id: gh_row.recommended_target_id.clone(),
+                },
+                TotpImportDecisionDto {
+                    import_id: cf_row.import_id.clone(),
+                    action: TotpImportActionKind::Skip,
+                    target_item_id: None,
+                },
+                TotpImportDecisionDto {
+                    import_id: aws_row.import_id.clone(),
+                    action: TotpImportActionKind::AttachOverwrite,
+                    target_item_id: aws_row.recommended_target_id.clone(),
+                },
+                TotpImportDecisionDto {
+                    import_id: unk_row.import_id.clone(),
+                    action: TotpImportActionKind::CreateNew,
+                    target_item_id: None,
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(summary.attached_count, 1);
+        assert_eq!(summary.skipped_count, 1);
+        assert_eq!(summary.overwritten_count, 1);
+        assert_eq!(summary.created_count, 1);
+
+        let gh = session
+            .logins
+            .iter()
+            .find(|l| l.original_id.as_deref() == Some("gh-1"))
+            .unwrap();
+        assert_eq!(
+            gh.normalized_totp_secret.as_ref().map(|s| s.as_str()),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+
+        let aws = session
+            .logins
+            .iter()
+            .find(|l| l.original_id.as_deref() == Some("aws-1"))
+            .unwrap();
+        assert_eq!(
+            aws.normalized_totp_secret.as_ref().map(|s| s.as_str()),
+            Some("NBSWY3DPEB3W64TM")
+        );
+        // Old AWS TOTP must have been archived into hidden custom field "备用 TOTP"
+        assert!(aws.fields.iter().any(|f| {
+            f.name.as_deref() == Some("备用 TOTP")
+                && f.value.as_ref().map(|v| v.as_str()) == Some("OLDSECRET2345678")
+        }));
+
+        // Single undo reverts entire TOTP batch atomically!
+        assert!(session.undo());
+        let gh_after_undo = session
+            .logins
+            .iter()
+            .find(|l| l.original_id.as_deref() == Some("gh-1"))
+            .unwrap();
+        assert!(gh_after_undo.totp.is_none());
+    }
+
+    #[test]
+    fn test_passkey_summary_and_selective_removal_with_undo() {
+        let bw_json = r#"{
+            "encrypted": false,
+            "folders": [],
+            "items": [{
+                "id": "ms-1",
+                "type": 1,
+                "name": "Microsoft",
+                "login": {
+                    "uris": [{ "uri": "https://login.microsoft.com" }],
+                    "username": "alice@hotmail.com",
+                    "password": "StrongPassword!123",
+                    "fido2Credentials": [
+                        {
+                            "credentialId": "cred-old-111122223333",
+                            "rpId": "login.live.com",
+                            "userName": "alice@hotmail.com",
+                            "creationDate": "2024-05-01T10:00:00Z"
+                        },
+                        {
+                            "credentialId": "cred-new-444455556666",
+                            "rpId": "login.microsoft.com",
+                            "userName": "alice@hotmail.com",
+                            "creationDate": "2026-01-15T12:00:00Z"
+                        }
+                    ]
+                }
+            }]
+        }"#;
+
+        let mut session = VaultSession::new();
+        session.add_parsed_file(
+            parse_bitwarden_json_str(bw_json, "s1", "bw.json", true).unwrap(),
+        );
+        let snap = session.build_snapshot();
+        let masked = &snap.site_clusters[0].items[0];
+        assert_eq!(masked.passkeys.len(), 2);
+        let old_fp = masked
+            .passkeys
+            .iter()
+            .find(|p| p.rp_id.as_deref() == Some("login.live.com"))
+            .unwrap()
+            .credential_fingerprint
+            .clone();
+
+        session
+            .update_item(
+                &masked.id,
+                UpdateItemPatchDto {
+                    name: "Microsoft".to_string(),
+                    username: "alice@hotmail.com".to_string(),
+                    password: None,
+                    totp: None,
+                    notes: None,
+                    uris: vec!["https://login.microsoft.com".to_string()],
+                    folder_name: None,
+                    favorite: false,
+                    remove_passkey_fingerprints: vec![old_fp],
+                },
+            )
+            .unwrap();
+
+        let snap2 = session.build_snapshot();
+        let after = &snap2.site_clusters[0].items[0];
+        assert_eq!(after.passkey_count, 1);
+        assert_eq!(after.passkeys.len(), 1);
+        assert_eq!(after.passkeys[0].rp_id.as_deref(), Some("login.microsoft.com"));
+
+        assert!(session.undo());
+        assert_eq!(session.build_snapshot().site_clusters[0].items[0].passkey_count, 2);
     }
 }

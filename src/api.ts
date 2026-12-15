@@ -12,6 +12,9 @@ import type {
   SyncPullResponseDto,
   SyncRestoreTrashResponseDto,
   SyncWritebackResponseDto,
+  TotpImportApplyResponseDto,
+  TotpImportDecisionDto,
+  TotpImportPreviewDto,
   UpdateItemPatch,
   VaultSnapshotDto,
 } from "./types";
@@ -60,6 +63,50 @@ export async function importVaultFiles(
     paths,
     sourceKind,
     isPrimary,
+  });
+}
+
+export async function pickTotpFile(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    directory: false,
+    title: "选择 Aegis / 验证器导出的 otpauth:// 纯文本文件",
+    filters: [
+      {
+        name: "otpauth 纯文本",
+        extensions: ["txt", "uri", "list"],
+      },
+    ],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? (selected[0] ?? null) : selected;
+}
+
+export async function previewTotpFile(
+  path: string
+): Promise<TotpImportPreviewDto> {
+  return invoke<TotpImportPreviewDto>("preview_totp_file", { path });
+}
+
+export async function previewTotpText(
+  content: string
+): Promise<TotpImportPreviewDto> {
+  return invoke<TotpImportPreviewDto>("preview_totp_text", { content });
+}
+
+export async function getTotpImportPreview(): Promise<TotpImportPreviewDto | null> {
+  return invoke<TotpImportPreviewDto | null>("get_totp_import_preview");
+}
+
+export async function clearTotpImportPreview(): Promise<void> {
+  return invoke<void>("clear_totp_import_preview");
+}
+
+export async function applyTotpImports(
+  decisions: TotpImportDecisionDto[]
+): Promise<TotpImportApplyResponseDto> {
+  return invoke<TotpImportApplyResponseDto>("apply_totp_imports", {
+    decisions,
   });
 }
 
@@ -187,6 +234,14 @@ export async function syncExecuteWriteback(
   backupDir: string | null
 ): Promise<SyncWritebackResponseDto> {
   return invoke<SyncWritebackResponseDto>("sync_execute_writeback", {
+    backupDir,
+  });
+}
+
+export async function syncRepairUriChecksums(
+  backupDir: string | null
+): Promise<SyncWritebackResponseDto> {
+  return invoke<SyncWritebackResponseDto>("sync_repair_uri_checksums", {
     backupDir,
   });
 }

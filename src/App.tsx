@@ -84,6 +84,7 @@ const DISCONNECTED_SYNC: SyncConnectionStatusDto = {
   pulledLoginCount: 0,
   orgSkippedCount: 0,
   trashedItems: [],
+  missingUriChecksumCount: 0,
 };
 
 interface ToastState {
@@ -102,14 +103,17 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [scanningBreaches, setScanningBreaches] = useState(false);
 
+  const allLogins = useMemo(
+    () => snapshot.siteClusters.flatMap((c) => c.items),
+    [snapshot.siteClusters]
+  );
+
   // Derive live manualMergeGroup from current snapshot so Edit/Delete never show stale items
   const manualMergeGroup = useMemo<ConflictGroupDto | null>(() => {
     if (manualMergeIds.length < 2) return null;
     const byId = new Map<string, MaskedItemDto>();
-    for (const cluster of snapshot.siteClusters) {
-      for (const item of cluster.items) {
-        byId.set(item.id, item);
-      }
+    for (const item of allLogins) {
+      byId.set(item.id, item);
     }
     const items = manualMergeIds
       .map((id) => byId.get(id))
@@ -130,7 +134,7 @@ export function App() {
       username: usernames.join(" / "),
       items,
     };
-  }, [manualMergeIds, snapshot.siteClusters]);
+  }, [manualMergeIds, allLogins]);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const applySnapshot = useCallback((next: VaultSnapshotDto) => {
@@ -647,8 +651,11 @@ export function App() {
           {tab === "import" && (
             <ImportPanel
               sources={snapshot.sources}
+              allLogins={allLogins}
               onImportPaths={handleImportPaths}
               onRemoveSource={handleRemoveSource}
+              onSnapshotUpdate={applySnapshot}
+              onNotify={notify}
               busy={busy}
             />
           )}
