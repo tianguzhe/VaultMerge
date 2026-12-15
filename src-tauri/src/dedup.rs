@@ -16,6 +16,7 @@ use crate::totp_import::{
 };
 use chrono::Utc;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -44,6 +45,11 @@ pub struct VaultSession {
     breach_checked_at: Option<String>,
     checked_unique_passwords: usize,
     pending_totp_batch: Option<ParsedTotpBatch>,
+    /// zxcvbn costs ~0.5 ms per password in release and `build_snapshot` runs after every user
+    /// action, so a 2000-item vault took ~1 s per click. Results are memoized here, keyed by a
+    /// session-salted hash of (password + zxcvbn user inputs) so no plaintext is retained.
+    /// `RefCell` because `build_snapshot` takes `&self`; access is serialized by the outer Mutex.
+    password_eval_cache: RefCell<HashMap<String, PasswordEval>>,
 }
 
 impl Default for VaultSession {
@@ -75,6 +81,7 @@ impl VaultSession {
             breach_checked_at: None,
             checked_unique_passwords: 0,
             pending_totp_batch: None,
+            password_eval_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -93,6 +100,7 @@ impl VaultSession {
         self.breach_checked_at = None;
         self.checked_unique_passwords = 0;
         self.pending_totp_batch = None;
+        self.password_eval_cache.get_mut().clear();
         self.session_salt.zeroize();
         self.session_salt = generate_session_salt();
     }
@@ -300,6 +308,7 @@ impl VaultSession {
                 imported_at: now_iso,
                 login_count: count,
                 non_login_count: 0,
+                cloud_account: None,
             });
             self.logins.extend(new_items);
         }
@@ -475,6 +484,7 @@ impl VaultSession {
                             }),
                         password: SecretString::from(old_pwd),
                     });
+                    normalize_password_history(item);
                 }
             }
             if pwd_changed && !new_pwd.is_empty() {
@@ -613,6 +623,38 @@ impl VaultSession {
         (affected_indices.len(), total_uris)
     }
 
+    /// Records the outcome of a server writeback: stamps newly assigned server cipher IDs and
+    /// folder IDs onto local items, then drops all undo checkpoints.
+    ///
+    /// Why the undo stack must go: checkpoints were captured before the write, so they lack the
+    /// new server IDs and still contain items that were just moved to the server Trash (whose
+    /// baselines are gone). Restoring one would make the next writeback POST those items again,
+    /// duplicating them on the server. The server write is a commit point that undo cannot cross.
+    ///
+    /// `assigned`: `(local_id, new_server_id, folder_id)`; `folder_updates`: `(local_id, folder_id)`.
+    pub fn commit_server_writeback(
+        &mut self,
+        assigned: &[(String, String, Option<String>)],
+        folder_updates: &[(String, Option<String>)],
+    ) {
+        for (local_id, server_id, folder_id) in assigned {
+            if let Some(item) = self.logins.iter_mut().find(|l| &l.id == local_id) {
+                item.original_id = Some(server_id.clone());
+                item.folder_id = folder_id.clone();
+            }
+        }
+        for (local_id, folder_id) in folder_updates {
+            if let Some(item) = self.logins.iter_mut().find(|l| &l.id == local_id) {
+                item.folder_id = folder_id.clone();
+            }
+        }
+        self.undo_stack.clear();
+    }
+
+    pub fn clear_undo_history(&mut self) {
+        self.undo_stack.clear();
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(cp) = self.undo_stack.pop() else {
             return false;
@@ -720,6 +762,18 @@ impl VaultSession {
         };
 
         let base_idx = find_in_group(&sel.base_item_id)?;
+        // Same rule as `item_priority_key`: an org base would absorb the personal items' data,
+        // never be written back by sync, and the personal items would go to the server Trash.
+        if self.logins[base_idx].organization_id.is_some()
+            && matching_indices
+                .iter()
+                .any(|&i| self.logins[i].organization_id.is_none())
+        {
+            return Err(
+                "不能以组织条目作为合并基础：同步不会回写组织条目，个人条目却会被移入回收站。请选择个人条目作为基础（其他字段仍可从组织条目选取）"
+                    .to_string(),
+            );
+        }
         let name_idx = find_in_group(&sel.name_from_id)?;
         let username_idx = find_in_group(&sel.username_from_id)?;
         let password_idx = find_in_group(&sel.password_from_id)?;
@@ -922,12 +976,7 @@ impl VaultSession {
             .map(|s| (s.id.as_str(), s.label.as_str()))
             .collect();
 
-        // Precompute zxcvbn evaluations once per login item
-        let evaluations: Vec<Option<PasswordEval>> = self
-            .logins
-            .iter()
-            .map(evaluate_password)
-            .collect();
+        let evaluations = self.evaluate_all_passwords();
 
         let masked_items: Vec<MaskedItemDto> = self
             .logins
@@ -972,14 +1021,14 @@ impl VaultSession {
                 let winner_idx = select_best_winner_index(&self.logins, &indices);
                 let first = &self.logins[indices[0]];
                 auto_mergeable_redundant_count += indices.len().saturating_sub(1);
-                let items = indices.iter().map(|&i| masked_items[i].clone()).collect();
+                let item_ids = indices.iter().map(|&i| self.logins[i].id.clone()).collect();
                 ExactDuplicateGroupDto {
                     group_id: gid,
                     site_key: first.site_key.clone(),
                     site_display: first.site_display.clone(),
                     username: first.username.clone(),
                     recommended_winner_id: self.logins[winner_idx].id.clone(),
-                    items,
+                    item_ids,
                 }
             })
             .collect();
@@ -998,14 +1047,14 @@ impl VaultSession {
             .into_iter()
             .map(|(gid, indices)| {
                 let first = &self.logins[indices[0]];
-                let items = indices.iter().map(|&i| masked_items[i].clone()).collect();
+                let item_ids = indices.iter().map(|&i| self.logins[i].id.clone()).collect();
                 ConflictGroupDto {
                     group_id: gid,
                     conflict_kind: ConflictKind::PasswordDiff,
                     site_key: first.site_key.clone(),
                     site_display: first.site_display.clone(),
                     username: first.username.clone(),
-                    items,
+                    item_ids,
                 }
             })
             .collect();
@@ -1023,14 +1072,14 @@ impl VaultSession {
                     distinct_names.push(u);
                 }
             }
-            let items = indices.iter().map(|&i| masked_items[i].clone()).collect();
+            let item_ids = indices.iter().map(|&i| self.logins[i].id.clone()).collect();
             conflict_groups.push(ConflictGroupDto {
                 group_id: gid,
                 conflict_kind: ConflictKind::UsernameAlias,
                 site_key: first.site_key.clone(),
                 site_display: first.site_display.clone(),
                 username: distinct_names.join(" / "),
-                items,
+                item_ids,
             });
         }
 
@@ -1050,14 +1099,14 @@ impl VaultSession {
                     .collect::<HashSet<_>>()
                     .len();
                 let has_conflicts = conflict_site_keys.contains(site_key.as_str());
-                let items = indices.iter().map(|&i| masked_items[i].clone()).collect();
+                let item_ids = indices.iter().map(|&i| self.logins[i].id.clone()).collect();
                 SiteClusterDto {
                     site_key,
                     site_display: display,
                     account_count: indices.len(),
                     unique_usernames,
                     has_conflicts,
-                    items,
+                    item_ids,
                 }
             })
             .collect();
@@ -1074,6 +1123,7 @@ impl VaultSession {
 
         VaultSnapshotDto {
             sources: self.sources.clone(),
+            items: masked_items,
             total_login_items: self.logins.len(),
             non_login_count: self.non_logins.len(),
             exact_duplicate_groups,
@@ -1278,6 +1328,9 @@ impl VaultSession {
         masked_items: &[MaskedItemDto],
         evaluations: &[Option<PasswordEval>],
     ) -> SecurityAuditDto {
+        let masked_by_id: HashMap<&str, &MaskedItemDto> =
+            masked_items.iter().map(|m| (m.id.as_str(), m)).collect();
+        let m = |id: &str| masked_by_id[id];
         let mut by_pwd_hash: HashMap<String, Vec<usize>> = HashMap::new();
 
         for (i, item) in self.logins.iter().enumerate() {
@@ -1318,7 +1371,7 @@ impl VaultSession {
 
             let first = &self.logins[indices[0]];
             let strength_score = evaluations[indices[0]].as_ref().map(|e| e.score).unwrap_or(0);
-            let items = indices.iter().map(|&i| masked_items[i].clone()).collect();
+            let item_ids = indices.iter().map(|&i| self.logins[i].id.clone()).collect();
 
             reuse_groups.push(ReuseGroupDto {
                 reuse_group_id: format!("reuse_{}", &token[..16]),
@@ -1326,14 +1379,14 @@ impl VaultSession {
                 password_length: first.password.char_len(),
                 strength_score,
                 site_count: distinct_sites.len(),
-                items,
+                item_ids,
             });
         }
 
         reuse_groups.sort_by(|a, b| {
             b.site_count
                 .cmp(&a.site_count)
-                .then_with(|| b.items.len().cmp(&a.items.len()))
+                .then_with(|| b.item_ids.len().cmp(&a.item_ids.len()))
         });
 
         let mut weak_items: Vec<WeakPasswordDto> = Vec::new();
@@ -1348,7 +1401,7 @@ impl VaultSession {
                         no_2fa_high_risk_count += 1;
                     }
                     weak_items.push(WeakPasswordDto {
-                        item: masked_items[i].clone(),
+                        item_id: self.logins[i].id.clone(),
                         score: eval.score,
                         warning: eval.warning.clone(),
                         suggestions: eval.suggestions.clone(),
@@ -1358,9 +1411,11 @@ impl VaultSession {
         }
 
         weak_items.sort_by(|a, b| {
-            a.score
-                .cmp(&b.score)
-                .then_with(|| a.item.password_length.cmp(&b.item.password_length))
+            a.score.cmp(&b.score).then_with(|| {
+                m(&a.item_id)
+                    .password_length
+                    .cmp(&m(&b.item_id).password_length)
+            })
         });
 
         let mut breached_items: Vec<BreachedPasswordDto> = Vec::new();
@@ -1378,7 +1433,7 @@ impl VaultSession {
                 if let Some(&count) = self.breach_counts_by_token.get(&token) {
                     if count > 0 {
                         breached_items.push(BreachedPasswordDto {
-                            item: masked_items[i].clone(),
+                            item_id: self.logins[i].id.clone(),
                             breach_count: count,
                         });
                     }
@@ -1387,7 +1442,7 @@ impl VaultSession {
             breached_items.sort_by(|a, b| {
                 b.breach_count
                     .cmp(&a.breach_count)
-                    .then_with(|| a.item.site_display.cmp(&b.item.site_display))
+                    .then_with(|| m(&a.item_id).site_display.cmp(&m(&b.item_id).site_display))
             });
         }
 
@@ -1402,12 +1457,12 @@ impl VaultSession {
                 .collect();
             if !http_uris.is_empty() {
                 unsecured_items.push(UnsecuredSiteDto {
-                    item: masked_items[i].clone(),
+                    item_id: self.logins[i].id.clone(),
                     http_uris,
                 });
             }
         }
-        unsecured_items.sort_by(|a, b| a.item.site_display.cmp(&b.item.site_display));
+        unsecured_items.sort_by(|a, b| m(&a.item_id).site_display.cmp(&m(&b.item_id).site_display));
 
         // Inactive 2FA / Passkey-ready sites: items with password, no TOTP, and no Passkey
         // whose site is known to support 2FA and/or Passkey
@@ -1421,7 +1476,7 @@ impl VaultSession {
                 site_security_capabilities(&item.site_display)
             {
                 missing_2fa_items.push(Missing2faItemDto {
-                    item: masked_items[i].clone(),
+                    item_id: self.logins[i].id.clone(),
                     supports_2fa,
                     supports_passkey,
                 });
@@ -1430,7 +1485,7 @@ impl VaultSession {
         missing_2fa_items.sort_by(|a, b| {
             b.supports_passkey
                 .cmp(&a.supports_passkey)
-                .then_with(|| a.item.site_display.cmp(&b.item.site_display))
+                .then_with(|| m(&a.item_id).site_display.cmp(&m(&b.item_id).site_display))
         });
 
         let security_score = compute_watchtower_score(
@@ -1459,6 +1514,52 @@ impl VaultSession {
 
     fn salted_password_token(&self, password: &str) -> String {
         salted_token_with_salt(&self.session_salt, password)
+    }
+
+    /// Evaluates every login password with zxcvbn, reusing cached results. The cache is rebuilt
+    /// from only the keys used in this pass, so edited/deleted passwords are evicted and its size
+    /// never exceeds the current number of logins.
+    fn evaluate_all_passwords(&self) -> Vec<Option<PasswordEval>> {
+        let mut previous = self.password_eval_cache.take();
+        let mut current: HashMap<String, PasswordEval> = HashMap::new();
+        let evaluations = self
+            .logins
+            .iter()
+            .map(|item| {
+                if item.password.is_empty() {
+                    return None;
+                }
+                let key = self.password_eval_key(item);
+                if let Some(hit) = current.get(&key) {
+                    return Some(hit.clone());
+                }
+                let eval = previous.remove(&key).or_else(|| evaluate_password(item))?;
+                current.insert(key, eval.clone());
+                Some(eval)
+            })
+            .collect();
+        *self.password_eval_cache.borrow_mut() = current;
+        evaluations
+    }
+
+    /// The zxcvbn score depends on the password AND the user inputs (username, site, name), so
+    /// all of them are part of the key. Each part is length-prefixed so that different splits of
+    /// the same concatenated bytes can never collide.
+    fn password_eval_key(&self, item: &VaultLoginItem) -> String {
+        let mut material = String::new();
+        for part in [
+            item.password.as_str(),
+            item.username.as_str(),
+            item.site_display.as_str(),
+            item.name.as_str(),
+        ] {
+            material.push_str(&part.len().to_string());
+            material.push(':');
+            material.push_str(part);
+        }
+        let key = self.salted_password_token(&material);
+        material.zeroize();
+        key
     }
 }
 
@@ -1818,7 +1919,10 @@ fn has_conflicting_totp(logins: &[VaultLoginItem], indices: &[usize]) -> bool {
     distinct_totps.len() > 1
 }
 
-/// Winner priority: Passkey > TOTP > Notes > Folder > Primary source > Revision date > URI count.
+/// Winner priority, highest first: personal (non-organization), Passkey, TOTP, notes, folder,
+/// primary source, revision date, URI count. Personal first is a hard rule: sync never writes
+/// organization items, so data merged into an org winner would never reach the server while the
+/// personal losers are moved to the server Trash.
 fn select_best_winner_index(logins: &[VaultLoginItem], indices: &[usize]) -> usize {
     *indices
         .iter()
@@ -1826,8 +1930,11 @@ fn select_best_winner_index(logins: &[VaultLoginItem], indices: &[usize]) -> usi
         .unwrap_or(&indices[0])
 }
 
-fn item_priority_key(item: &VaultLoginItem) -> (usize, bool, bool, bool, bool, String, usize) {
+fn item_priority_key(
+    item: &VaultLoginItem,
+) -> (bool, usize, bool, bool, bool, bool, String, usize) {
     (
+        item.organization_id.is_none(),
         item.fido2_credentials.len(),
         item.totp.is_some(),
         item.notes.as_ref().is_some_and(|n| !n.is_empty()),
@@ -1840,7 +1947,8 @@ fn item_priority_key(item: &VaultLoginItem) -> (usize, bool, bool, bool, bool, S
 
 /// Losslessly merges metadata from `others` into `winner`.
 /// When `archive_other_passwords` is true (conflict resolution), differing non-empty passwords
-/// are appended to `winner.password_history` so nothing is ever irreversibly lost.
+/// are archived into `winner.password_history` (see `normalize_password_history` for ordering and
+/// the 5-entry cap) so nothing is ever irreversibly lost.
 pub fn merge_into_winner(
     winner: &mut VaultLoginItem,
     others: &[VaultLoginItem],
@@ -2074,8 +2182,51 @@ pub fn merge_into_winner(
             });
         }
     }
+    normalize_password_history(winner);
 }
 
+/// Official Bitwarden clients store `passwordHistory` newest-first and keep only the first 5
+/// entries whenever they save a cipher (the server does not limit it). Entries we append at the
+/// end, or beyond 5, would therefore be silently dropped the next time the item is edited in an
+/// official client.
+pub const MAX_PASSWORD_HISTORY: usize = 5;
+const OVERFLOW_HISTORY_FIELD_PREFIX: &str = "历史密码";
+
+/// Sorts history newest-first and moves entries beyond `MAX_PASSWORD_HISTORY` into hidden custom
+/// fields (`历史密码 <date>`), which official clients never truncate. Idempotent.
+fn normalize_password_history(item: &mut VaultLoginItem) {
+    let sort_key = |date: &str| chrono::DateTime::parse_from_rfc3339(date).ok();
+    // Unparseable dates sort last (treated as oldest); ties keep their existing order.
+    item.password_history
+        .sort_by_key(|h| std::cmp::Reverse(sort_key(&h.last_used_date)));
+    if item.password_history.len() <= MAX_PASSWORD_HISTORY {
+        return;
+    }
+    for entry in item.password_history.split_off(MAX_PASSWORD_HISTORY) {
+        let already_kept = item.fields.iter().any(|f| {
+            f.field_type == 1
+                && f.value
+                    .as_ref()
+                    .is_some_and(|v| v.as_str() == entry.password.as_str())
+        });
+        if already_kept {
+            continue;
+        }
+        let date = entry
+            .last_used_date
+            .get(..10)
+            .unwrap_or(&entry.last_used_date);
+        item.fields.push(CustomField {
+            name: Some(format!("{OVERFLOW_HISTORY_FIELD_PREFIX} {date}")),
+            value: Some(entry.password.clone()),
+            field_type: 1,
+            linked_id: None,
+            extra: serde_json::Map::new(),
+        });
+    }
+}
+
+#[derive(Clone)]
 struct PasswordEval {
     score: u8,
     warning: Option<String>,
@@ -2184,6 +2335,7 @@ fn to_masked_dto(
         source_label: source_label.to_string(),
         source_kind: item.source_kind,
         is_from_primary: item.is_from_primary,
+        is_organization_item: item.organization_id.is_some(),
         name: item.name.clone(),
         site_key: item.site_key.clone(),
         site_display: item.site_display.clone(),
@@ -2214,6 +2366,13 @@ mod tests {
     use crate::parsers::{parse_bitwarden_json_str, parse_csv_str, parse_onepassword_1pux_bytes};
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    fn find_masked<'a>(snap: &'a VaultSnapshotDto, id: &str) -> &'a MaskedItemDto {
+        snap.items
+            .iter()
+            .find(|m| m.id == id)
+            .expect("item id must exist in snapshot.items")
+    }
 
     #[test]
     fn test_psl_and_special_uri_normalization() {
@@ -2372,7 +2531,7 @@ Example,https://m.example.com,USER@test.com,NewPass#333!VeryStrong,Note C,\n";
         let snap = session.build_snapshot();
         assert_eq!(snap.exact_duplicate_groups.len(), 0);
         assert_eq!(snap.conflict_groups.len(), 1);
-        assert_eq!(snap.conflict_groups[0].items.len(), 3);
+        assert_eq!(snap.conflict_groups[0].item_ids.len(), 3);
 
         let group_id = snap.conflict_groups[0].group_id.clone();
         let winner_id = session
@@ -2607,7 +2766,7 @@ id.tvb.com,https://id.tvb.com,,TvbPass!22,,\n";
             .find(|g| g.site_display == "tvb.com")
             .expect("blank-username entry on tvb.com should be flagged for review");
         assert_eq!(tvb_group.conflict_kind, ConflictKind::UsernameAlias);
-        assert_eq!(tvb_group.items.len(), 2);
+        assert_eq!(tvb_group.item_ids.len(), 2);
 
         // Resolving blank-username group keeps the named account and absorbs the blank entry's URI
         let winner_id = session
@@ -2682,6 +2841,66 @@ GitHub,https://github.com,alice,OldWeakPass1,Initial note,\n";
         assert_eq!(session.logins.len(), 0);
         assert!(session.undo());
         assert_eq!(session.logins.len(), 1);
+    }
+
+    #[test]
+    fn test_commit_server_writeback_stamps_ids_and_invalidates_undo() {
+        let csv = "Title,URL,Username,Password,Notes,OTPAuth\n\
+Linear,https://linear.app,alice,NewPass!456,,\n\
+Figma,https://figma.com,bob,AnotherPass!789,,\n";
+        let mut session = VaultSession::new();
+        session.add_parsed_file(
+            parse_csv_str(csv, SourceKind::AppleCsv, "s1", "a.csv", true).unwrap(),
+        );
+        let local_id = session.logins[0].id.clone();
+        let other_id = session.logins[1].id.clone();
+        session.delete_item(&other_id).unwrap();
+        assert!(!session.undo_stack.is_empty());
+
+        session.commit_server_writeback(
+            &[(
+                local_id.clone(),
+                "srv-new".to_string(),
+                Some("f-1".to_string()),
+            )],
+            &[],
+        );
+
+        let item = session.logins.iter().find(|l| l.id == local_id).unwrap();
+        assert_eq!(item.original_id.as_deref(), Some("srv-new"));
+        assert_eq!(item.folder_id.as_deref(), Some("f-1"));
+        // Checkpoints predate the server write (no server IDs); undoing into them would make the
+        // next writeback re-create already-uploaded ciphers as duplicates.
+        assert!(!session.undo());
+        assert_eq!(session.logins[0].original_id.as_deref(), Some("srv-new"));
+    }
+
+    #[test]
+    fn test_password_eval_cache_tracks_edits_and_stays_bounded() {
+        let csv = "Title,URL,Username,Password,Notes,OTPAuth\n\
+GitHub,https://github.com,alice,password,,\n";
+        let mut session = VaultSession::new();
+        session.add_parsed_file(
+            parse_csv_str(csv, SourceKind::AppleCsv, "s1", "a.csv", true).unwrap(),
+        );
+        let id = session.logins[0].id.clone();
+        let score_of = |s: &VaultSession| {
+            let snap = s.build_snapshot();
+            find_masked(&snap, &snap.site_clusters[0].item_ids[0]).strength_score
+        };
+
+        assert_eq!(score_of(&session), Some(0));
+        // Cached path must return the same result
+        assert_eq!(score_of(&session), Some(0));
+
+        session.logins[0].password = SecretString::from("N3w!Str0ng#Passw0rd$2026-xq");
+        assert_eq!(score_of(&session), Some(4));
+        // Stale entry for the old password is evicted
+        assert_eq!(session.password_eval_cache.borrow().len(), 1);
+
+        session.delete_item(&id).unwrap();
+        session.build_snapshot();
+        assert!(session.password_eval_cache.borrow().is_empty());
     }
 
     #[test]
@@ -2874,7 +3093,7 @@ GitHub,https://github.com,alice,OldWeakPass1,Initial note,\n";
         );
         let snap = session.build_snapshot();
         assert_eq!(snap.conflict_groups.len(), 1);
-        assert_eq!(snap.conflict_groups[0].items.len(), 3);
+        assert_eq!(snap.conflict_groups[0].item_ids.len(), 3);
         let gid = snap.conflict_groups[0].group_id.clone();
 
         let alice_id = session.logins.iter().find(|l| l.original_id.as_deref() == Some("g-alice")).unwrap().id.clone();
@@ -3000,7 +3219,10 @@ Local,http://localhost:3000,dev,X9!vQ2#mK8$pL5&rT7*wB,,\n";
 
         // Only public http://github.com is flagged; LAN IP & localhost are ignored
         assert_eq!(snap.audit.unsecured_items.len(), 1);
-        assert_eq!(snap.audit.unsecured_items[0].item.site_display, "github.com");
+        assert_eq!(
+            find_masked(&snap, &snap.audit.unsecured_items[0].item_id).site_display,
+            "github.com"
+        );
 
         // GitHub is known to support both 2FA & Passkey and currently has neither
         assert_eq!(snap.audit.missing_2fa_items.len(), 1);
@@ -3009,7 +3231,7 @@ Local,http://localhost:3000,dev,X9!vQ2#mK8$pL5&rT7*wB,,\n";
         assert!(snap.audit.security_score < 100);
 
         // 1-click upgrade HTTP -> HTTPS resolves unsecured warning and supports undo
-        let gh_id = snap.audit.unsecured_items[0].item.id.clone();
+        let gh_id = snap.audit.unsecured_items[0].item_id.clone();
         let upgraded = session.upgrade_item_uris_to_https(&gh_id).unwrap();
         assert_eq!(upgraded, 1);
         let snap2 = session.build_snapshot();
@@ -3319,7 +3541,7 @@ otpauth://totp/UnknownService:bob?secret=KRSXG5CTMVRXEZLU&issuer=UnknownService\
             parse_bitwarden_json_str(bw_json, "s1", "bw.json", true).unwrap(),
         );
         let snap = session.build_snapshot();
-        let masked = &snap.site_clusters[0].items[0];
+        let masked = find_masked(&snap, &snap.site_clusters[0].item_ids[0]);
         assert_eq!(masked.passkeys.len(), 2);
         let old_fp = masked
             .passkeys
@@ -3347,12 +3569,162 @@ otpauth://totp/UnknownService:bob?secret=KRSXG5CTMVRXEZLU&issuer=UnknownService\
             .unwrap();
 
         let snap2 = session.build_snapshot();
-        let after = &snap2.site_clusters[0].items[0];
+        let after = find_masked(&snap2, &snap2.site_clusters[0].item_ids[0]);
         assert_eq!(after.passkey_count, 1);
         assert_eq!(after.passkeys.len(), 1);
         assert_eq!(after.passkeys[0].rp_id.as_deref(), Some("login.microsoft.com"));
 
         assert!(session.undo());
-        assert_eq!(session.build_snapshot().site_clusters[0].items[0].passkey_count, 2);
+        let snap3 = session.build_snapshot();
+        assert_eq!(
+            find_masked(&snap3, &snap3.site_clusters[0].item_ids[0]).passkey_count,
+            2
+        );
+    }
+
+    #[test]
+    fn test_snapshot_serializes_each_item_once_and_all_refs_resolve() {
+        let csv = "Title,URL,Username,Password,Notes,OTPAuth\n\
+GitHub,http://github.com,alice,password,,\n\
+GitHub2,https://github.com,alice,password,,\n\
+GitHub3,https://github.com,alice,Other!Pass99,,\n\
+Gitlab,https://gitlab.com,bob,password,,\n";
+        let mut session = VaultSession::new();
+        session.add_parsed_file(
+            parse_csv_str(csv, SourceKind::AppleCsv, "s1", "a.csv", true).unwrap(),
+        );
+        let snap = session.build_snapshot();
+
+        let ids: HashSet<&str> = snap.items.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids.len(), session.logins.len());
+        assert_eq!(snap.items.len(), session.logins.len());
+
+        let mut refs: Vec<&String> = Vec::new();
+        snap.exact_duplicate_groups
+            .iter()
+            .for_each(|g| refs.extend(&g.item_ids));
+        snap.conflict_groups
+            .iter()
+            .for_each(|g| refs.extend(&g.item_ids));
+        snap.site_clusters
+            .iter()
+            .for_each(|g| refs.extend(&g.item_ids));
+        snap.audit
+            .reuse_groups
+            .iter()
+            .for_each(|g| refs.extend(&g.item_ids));
+        refs.extend(snap.audit.weak_items.iter().map(|w| &w.item_id));
+        refs.extend(snap.audit.unsecured_items.iter().map(|w| &w.item_id));
+        refs.extend(snap.audit.missing_2fa_items.iter().map(|w| &w.item_id));
+        assert!(!snap.exact_duplicate_groups.is_empty());
+        assert!(!snap.audit.reuse_groups.is_empty());
+        assert!(!snap.audit.unsecured_items.is_empty());
+        assert!(refs.iter().all(|id| ids.contains(id.as_str())));
+    }
+
+    #[test]
+    fn test_password_history_newest_first_capped_overflow_kept_in_hidden_fields() {
+        let mut csv = String::from("Title,URL,Username,Password,Notes,OTPAuth\n");
+        for i in 0..8 {
+            csv.push_str(&format!("GitHub,https://github.com,alice,Pass-{i}!xyz,,\n"));
+        }
+        let mut session = VaultSession::new();
+        session.add_parsed_file(
+            parse_csv_str(&csv, SourceKind::AppleCsv, "s1", "a.csv", true).unwrap(),
+        );
+        for (i, item) in session.logins.iter_mut().enumerate() {
+            item.revision_date = Some(format!("2026-01-0{}T00:00:00.000Z", i + 1));
+        }
+        let winner = session.logins[7].clone();
+        let losers: Vec<VaultLoginItem> = session.logins[..7].to_vec();
+        let mut merged = winner.clone();
+        merge_into_winner(&mut merged, &losers, true);
+
+        // Official clients keep only the first 5 entries (newest first) on save
+        assert_eq!(merged.password_history.len(), MAX_PASSWORD_HISTORY);
+        let dates: Vec<&str> = merged
+            .password_history
+            .iter()
+            .map(|h| h.last_used_date.as_str())
+            .collect();
+        let mut sorted = dates.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(dates, sorted);
+        assert_eq!(merged.password_history[0].password.as_str(), "Pass-6!xyz");
+
+        // Nothing is lost: the 2 oldest passwords moved to hidden custom fields
+        let overflow: Vec<&str> = merged
+            .fields
+            .iter()
+            .filter(|f| {
+                f.field_type == 1 && f.name.as_deref().is_some_and(|n| n.starts_with("历史密码"))
+            })
+            .filter_map(|f| f.value.as_ref().map(|v| v.as_str()))
+            .collect();
+        assert_eq!(overflow.len(), 2);
+        assert!(overflow.contains(&"Pass-0!xyz") && overflow.contains(&"Pass-1!xyz"));
+
+        // Idempotent: normalizing again must not duplicate overflow fields
+        let before = merged.fields.len();
+        normalize_password_history(&mut merged);
+        assert_eq!(merged.fields.len(), before);
+    }
+
+    #[test]
+    fn test_org_item_never_wins_over_personal_item() {
+        let bw_json = r#"{
+            "encrypted": false,
+            "items": [
+                { "id": "org-1", "type": 1, "name": "GitHub", "organizationId": "org-a",
+                  "login": { "uris": [{ "uri": "https://github.com" }], "username": "alice", "password": "Same!Pass1",
+                             "fido2Credentials": [{ "credentialId": "c1", "rpId": "github.com" }] } },
+                { "id": "srv-1", "type": 1, "name": "GitHub", "organizationId": null,
+                  "login": { "uris": [{ "uri": "https://github.com" }], "username": "alice", "password": "Same!Pass1" } }
+            ]
+        }"#;
+        let mut session = VaultSession::new();
+        session.add_parsed_file(parse_bitwarden_json_str(bw_json, "s1", "bw.json", true).unwrap());
+        let org_id = session
+            .logins
+            .iter()
+            .find(|l| l.organization_id.is_some())
+            .unwrap()
+            .id
+            .clone();
+        let personal_id = session
+            .logins
+            .iter()
+            .find(|l| l.organization_id.is_none())
+            .unwrap()
+            .id
+            .clone();
+        let snap = session.build_snapshot();
+        assert!(find_masked(&snap, &org_id).is_organization_item);
+
+        // Without the org rule the Passkey-bearing org item would win the exact-duplicate merge
+        let mut auto = VaultSession::new();
+        auto.add_parsed_file(parse_bitwarden_json_str(bw_json, "s1", "bw.json", true).unwrap());
+        assert_eq!(auto.auto_merge_all_exact_duplicates(), 1);
+        assert_eq!(auto.logins.len(), 1);
+        assert!(auto.logins[0].organization_id.is_none());
+        assert_eq!(auto.logins[0].fido2_credentials.len(), 1);
+
+        // Manual selection with the org item as base is rejected while a personal item is included
+        let gid = conflict_group_key(&session.logins[0]);
+        let sel = |base: &str| ConflictMergeSelectionDto {
+            included_item_ids: vec![org_id.clone(), personal_id.clone()],
+            base_item_id: base.to_string(),
+            name_from_id: base.to_string(),
+            username_from_id: base.to_string(),
+            password_from_id: base.to_string(),
+            totp_from_id: None,
+            merge_metadata: true,
+        };
+        assert!(session
+            .resolve_conflict_with_selection(&gid, sel(&org_id))
+            .is_err());
+        assert!(session
+            .resolve_conflict_with_selection(&gid, sel(&personal_id))
+            .is_ok());
     }
 }

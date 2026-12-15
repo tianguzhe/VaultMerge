@@ -21,6 +21,16 @@ pub fn zeroize_json_value(value: &mut Value) {
     }
 }
 
+/// Owns a parsed JSON tree that holds plaintext secrets and wipes every string in it on drop,
+/// including when parsing bails out early through `?`.
+pub struct ZeroizeJsonOnDrop(pub Value);
+
+impl Drop for ZeroizeJsonOnDrop {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
 pub fn zeroize_json_map(map: &mut Map<String, Value>) {
     for (_, v) in map.iter_mut() {
         zeroize_json_value(v);
@@ -112,6 +122,10 @@ pub struct ImportSource {
     pub imported_at: String,
     pub login_count: usize,
     pub non_login_count: usize,
+    /// `<server_url>|<account id>` for sources pulled from a Bitwarden/Vaultwarden account; used
+    /// to recognise the same account's earlier pull after a disconnect + re-login. Backend-only.
+    #[serde(skip)]
+    pub cloud_account: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +276,7 @@ pub struct MaskedItemDto {
     pub favorite: bool,
     pub revision_date: Option<String>,
     pub strength_score: Option<u8>,
+    pub is_organization_item: bool,
 }
 
 /// Returned ONLY on explicit user click ("Reveal") for a single item ID.
@@ -282,7 +297,8 @@ pub struct ExactDuplicateGroupDto {
     pub site_display: String,
     pub username: String,
     pub recommended_winner_id: String,
-    pub items: Vec<MaskedItemDto>,
+    /// IDs into `VaultSnapshotDto::items` (each item is serialized once per snapshot).
+    pub item_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,7 +316,8 @@ pub struct ConflictGroupDto {
     pub site_key: String,
     pub site_display: String,
     pub username: String,
-    pub items: Vec<MaskedItemDto>,
+    /// IDs into `VaultSnapshotDto::items` (each item is serialized once per snapshot).
+    pub item_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,7 +328,8 @@ pub struct SiteClusterDto {
     pub account_count: usize,
     pub unique_usernames: usize,
     pub has_conflicts: bool,
-    pub items: Vec<MaskedItemDto>,
+    /// IDs into `VaultSnapshotDto::items` (each item is serialized once per snapshot).
+    pub item_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,13 +340,14 @@ pub struct ReuseGroupDto {
     pub password_length: usize,
     pub strength_score: u8,
     pub site_count: usize,
-    pub items: Vec<MaskedItemDto>,
+    /// IDs into `VaultSnapshotDto::items` (each item is serialized once per snapshot).
+    pub item_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeakPasswordDto {
-    pub item: MaskedItemDto,
+    pub item_id: String,
     pub score: u8,
     pub warning: Option<String>,
     pub suggestions: Vec<String>,
@@ -337,21 +356,21 @@ pub struct WeakPasswordDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BreachedPasswordDto {
-    pub item: MaskedItemDto,
+    pub item_id: String,
     pub breach_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnsecuredSiteDto {
-    pub item: MaskedItemDto,
+    pub item_id: String,
     pub http_uris: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Missing2faItemDto {
-    pub item: MaskedItemDto,
+    pub item_id: String,
     pub supports_2fa: bool,
     pub supports_passkey: bool,
 }
@@ -376,6 +395,9 @@ pub struct SecurityAuditDto {
 #[serde(rename_all = "camelCase")]
 pub struct VaultSnapshotDto {
     pub sources: Vec<ImportSource>,
+    /// Every masked login exactly once. Groups and audit lists reference these by ID: embedding
+    /// full copies made a 2000-item snapshot ~1.2 MB, re-sent over IPC after every action.
+    pub items: Vec<MaskedItemDto>,
     pub total_login_items: usize,
     pub non_login_count: usize,
     pub exact_duplicate_groups: Vec<ExactDuplicateGroupDto>,

@@ -33,6 +33,8 @@ pub enum CryptoError {
     RandomFailed(String),
     #[error("不支持的密文类型: {0}")]
     UnsupportedCipherType(String),
+    #[error("密文类型与密钥类型不匹配（拒绝无 MAC 的 type 0 密文以防降级攻击）")]
+    KeyTypeMismatch,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +47,39 @@ pub enum KdfParams {
         memory_mb: u32,
         parallelism: u32,
     },
+}
+
+impl KdfParams {
+    /// Rejects parameters outside the bounds official Bitwarden clients accept from prelogin
+    /// (`kdf-config.ts`; PBKDF2 floor is the prelogin minimum of 5,000). KDF parameters come from
+    /// the server, so without this a malicious or MITM server could send `iterations = 1` to make
+    /// the master password hash we submit trivially crackable, or a huge Argon2 memory cost to
+    /// exhaust client RAM.
+    pub fn validate(&self) -> Result<(), CryptoError> {
+        let check = |name: &str, value: u32, min: u32, max: u32| {
+            if (min..=max).contains(&value) {
+                Ok(())
+            } else {
+                Err(CryptoError::InvalidKdfParams(format!(
+                    "{name} = {value} 超出 Bitwarden 官方允许范围 {min}–{max}，已拒绝（服务器可能被篡改）"
+                )))
+            }
+        };
+        match *self {
+            KdfParams::Pbkdf2Sha256 { iterations } => {
+                check("PBKDF2 迭代次数", iterations, 5_000, 2_000_000)
+            }
+            KdfParams::Argon2id {
+                iterations,
+                memory_mb,
+                parallelism,
+            } => {
+                check("Argon2 迭代次数", iterations, 2, 10)?;
+                check("Argon2 内存 (MB)", memory_mb, 16, 1024)?;
+                check("Argon2 并行度", parallelism, 1, 16)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -113,16 +148,12 @@ pub fn derive_master_key(
     email: &str,
     kdf: &KdfParams,
 ) -> Result<MasterKey, CryptoError> {
+    kdf.validate()?;
     let normalized_email = email.trim().to_lowercase();
     let mut key = [0u8; 32];
 
     match *kdf {
         KdfParams::Pbkdf2Sha256 { iterations } => {
-            if iterations == 0 {
-                return Err(CryptoError::InvalidKdfParams(
-                    "PBKDF2 迭代次数必须大于 0".to_string(),
-                ));
-            }
             pbkdf2_hmac::<Sha256>(
                 master_password.as_bytes(),
                 normalized_email.as_bytes(),
@@ -230,6 +261,12 @@ pub fn decrypt_cipher_bytes(
                 .map_err(|_| CryptoError::DecryptFailed)
         }
         "0" => {
+            // Type 0 has no MAC. Accepting it with a MAC-bearing key would let anyone strip the
+            // MAC off a type 2 string and bypass integrity checks; the official SDK returns
+            // WrongKeyType for this pair (`test_decrypt_downgrade_encstring_prevention`).
+            if key.mac_key.is_some() {
+                return Err(CryptoError::KeyTypeMismatch);
+            }
             let parts: Vec<&str> = body.split('|').collect();
             if parts.len() != 2 {
                 return Err(CryptoError::InvalidCipherString(
@@ -358,5 +395,91 @@ mod tests {
             decrypt_string(&ct, &stretched).unwrap(),
             "hello bitwarden argon2id"
         );
+    }
+
+    #[test]
+    fn test_type0_downgrade_rejected_when_key_has_mac() {
+        let mut raw = [7u8; 64];
+        let key = SymmetricKey::from_raw_bytes(&raw).unwrap();
+        raw.zeroize();
+        let ct = encrypt_string("secret", &key).unwrap();
+        // Strip the MAC and relabel as type 0: must not bypass HMAC verification
+        let body = ct.strip_prefix("2.").unwrap();
+        let (iv_ct, _mac) = body.rsplit_once('|').unwrap();
+        let downgraded = format!("0.{iv_ct}");
+        assert!(matches!(
+            decrypt_string(&downgraded, &key),
+            Err(CryptoError::KeyTypeMismatch)
+        ));
+
+        // A legacy 32-byte key without MAC still decrypts genuine type 0 ciphertext
+        let legacy = SymmetricKey::from_raw_bytes(&[9u8; 32]).unwrap();
+        let iv = [1u8; 16];
+        let enc = Aes256CbcEnc::new_from_slices(&legacy.enc_key, &iv).unwrap();
+        let ct0 = enc.encrypt_padded_vec_mut::<Pkcs7>(b"legacy");
+        let type0 = format!("0.{}|{}", B64.encode(iv), B64.encode(ct0));
+        assert_eq!(decrypt_string(&type0, &legacy).unwrap(), "legacy");
+    }
+
+    #[test]
+    fn test_kdf_params_outside_official_ranges_rejected() {
+        let rejected = [
+            KdfParams::Pbkdf2Sha256 { iterations: 1 },
+            KdfParams::Pbkdf2Sha256 { iterations: 4_999 },
+            KdfParams::Pbkdf2Sha256 {
+                iterations: 2_000_001,
+            },
+            KdfParams::Argon2id {
+                iterations: 1,
+                memory_mb: 64,
+                parallelism: 4,
+            },
+            KdfParams::Argon2id {
+                iterations: 11,
+                memory_mb: 64,
+                parallelism: 4,
+            },
+            KdfParams::Argon2id {
+                iterations: 3,
+                memory_mb: 15,
+                parallelism: 4,
+            },
+            KdfParams::Argon2id {
+                iterations: 3,
+                memory_mb: 1025,
+                parallelism: 4,
+            },
+            KdfParams::Argon2id {
+                iterations: 3,
+                memory_mb: 64,
+                parallelism: 0,
+            },
+            KdfParams::Argon2id {
+                iterations: 3,
+                memory_mb: 64,
+                parallelism: 17,
+            },
+        ];
+        for kdf in &rejected {
+            assert!(
+                matches!(
+                    derive_master_key("pw", "a@b.c", kdf),
+                    Err(CryptoError::InvalidKdfParams(_))
+                ),
+                "{kdf:?} should be rejected"
+            );
+        }
+        assert!(KdfParams::Pbkdf2Sha256 {
+            iterations: 600_000
+        }
+        .validate()
+        .is_ok());
+        assert!(KdfParams::Argon2id {
+            iterations: 3,
+            memory_mb: 64,
+            parallelism: 4
+        }
+        .validate()
+        .is_ok());
     }
 }

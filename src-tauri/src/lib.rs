@@ -20,6 +20,7 @@ use models::{
 use totp_import::{TotpImportApplySummaryDto, TotpImportDecisionDto, TotpImportPreviewDto};
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
@@ -36,6 +37,19 @@ pub struct AppState {
     session: Mutex<VaultSession>,
     clipboard: Arc<Mutex<ClipboardGuard>>,
     sync_conn: tauri::async_runtime::Mutex<Option<BitwardenConnection>>,
+    /// True while a sync operation (pull / writeback / checksum repair / trash restore) runs.
+    /// Those span many awaits without holding the session lock, so edits made meanwhile would be
+    /// written against a stale plan or wiped by the commit/refresh at the end.
+    sync_in_progress: AtomicBool,
+}
+
+/// Clears `sync_in_progress` when the sync command ends, including on error or panic.
+struct SyncInProgressGuard<'a>(&'a AtomicBool);
+
+impl Drop for SyncInProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Default for AppState {
@@ -44,6 +58,7 @@ impl Default for AppState {
             session: Mutex::new(VaultSession::new()),
             clipboard: Arc::new(Mutex::new(ClipboardGuard::default())),
             sync_conn: tauri::async_runtime::Mutex::new(None),
+            sync_in_progress: AtomicBool::new(false),
         }
     }
 }
@@ -53,6 +68,24 @@ impl AppState {
         self.session
             .lock()
             .map_err(|_| "会话状态锁异常".to_string())
+    }
+
+    /// Lock for commands that modify the workspace. The flag is checked while holding the
+    /// session lock, and `begin_sync` sets it under the same lock, so an edit is either fully
+    /// before the sync takes its snapshot or rejected — never interleaved.
+    fn lock_session_for_edit(&self) -> Result<MutexGuard<'_, VaultSession>, String> {
+        let guard = self.lock_session()?;
+        if self.sync_in_progress.load(Ordering::Acquire) {
+            return Err("云端同步进行中，请等待完成后再修改工作区".to_string());
+        }
+        Ok(guard)
+    }
+
+    /// Call after acquiring `sync_conn` (which already serializes sync commands).
+    fn begin_sync(&self) -> Result<SyncInProgressGuard<'_>, String> {
+        let _session = self.lock_session()?;
+        self.sync_in_progress.store(true, Ordering::Release);
+        Ok(SyncInProgressGuard(&self.sync_in_progress))
     }
 }
 
@@ -75,6 +108,9 @@ pub struct TotpImportApplyResponseDto {
 pub struct SyncPullResponseDto {
     pub connection: SyncConnectionStatusDto,
     pub snapshot: VaultSnapshotDto,
+    /// Items of this account's previous pull kept after a reconnect (local edits, or no longer
+    /// on the server); they appear in the diff preview for review.
+    pub reconnect_kept_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,12 +129,15 @@ pub struct SyncRestoreTrashResponseDto {
     pub snapshot: VaultSnapshotDto,
 }
 
-#[tauri::command]
+// Commands that parse files or rebuild the snapshot use `command(async)`: Tauri v2 runs plain
+// sync commands on the main thread, where seconds of zxcvbn / parsing work would freeze the UI.
+// Cheap single-item commands (reveal / copy / TOTP preview state) stay synchronous.
+#[tauri::command(async)]
 fn get_snapshot(state: State<'_, AppState>) -> Result<VaultSnapshotDto, String> {
     Ok(state.lock_session()?.build_snapshot())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_vault_files(
     paths: Vec<String>,
     source_kind: Option<SourceKind>,
@@ -118,14 +157,14 @@ fn import_vault_files(
         parsed_files.push(parsed);
     }
 
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     for pf in parsed_files {
         guard.add_parsed_file(pf);
     }
     Ok(guard.build_snapshot())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn preview_totp_file(
     path: String,
     state: State<'_, AppState>,
@@ -135,7 +174,7 @@ fn preview_totp_file(
     Ok(guard.stage_totp_batch(batch))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn preview_totp_text(
     mut content: String,
     state: State<'_, AppState>,
@@ -162,21 +201,33 @@ fn clear_totp_import_preview(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_totp_imports(
     decisions: Vec<TotpImportDecisionDto>,
     state: State<'_, AppState>,
 ) -> Result<TotpImportApplyResponseDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     let summary = guard.apply_totp_imports(decisions)?;
     let snapshot = guard.build_snapshot();
     Ok(TotpImportApplyResponseDto { summary, snapshot })
 }
 
+/// Removing the cloud source also disconnects: otherwise the live connection keeps a baseline
+/// whose items are no longer in the session, and the next writeback would trash the whole vault.
 #[tauri::command]
-fn remove_source(source_id: String, state: State<'_, AppState>) -> Result<VaultSnapshotDto, String> {
-    let mut guard = state.lock_session()?;
+async fn remove_source(
+    source_id: String,
+    state: State<'_, AppState>,
+) -> Result<VaultSnapshotDto, String> {
+    let mut conn_guard = state.sync_conn.lock().await;
+    let mut guard = state.lock_session_for_edit()?;
     guard.remove_source(&source_id);
+    if conn_guard
+        .as_ref()
+        .is_some_and(|c| c.source_id.as_deref() == Some(source_id.as_str()))
+    {
+        *conn_guard = None;
+    }
     Ok(guard.build_snapshot())
 }
 
@@ -193,9 +244,9 @@ async fn clear_session(state: State<'_, AppState>) -> Result<VaultSnapshotDto, S
     Ok(guard.build_snapshot())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn auto_merge_all_duplicates(state: State<'_, AppState>) -> Result<MergeActionResultDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     let merged_count = guard.auto_merge_all_exact_duplicates();
     Ok(MergeActionResultDto {
         merged_count,
@@ -203,12 +254,12 @@ fn auto_merge_all_duplicates(state: State<'_, AppState>) -> Result<MergeActionRe
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn auto_merge_duplicate_group(
     group_id: String,
     state: State<'_, AppState>,
 ) -> Result<MergeActionResultDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     let merged_count = guard.auto_merge_single_duplicate_group(&group_id);
     Ok(MergeActionResultDto {
         merged_count,
@@ -216,13 +267,13 @@ fn auto_merge_duplicate_group(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn resolve_conflict_with_selection(
     group_id: String,
     selection: ConflictMergeSelectionDto,
     state: State<'_, AppState>,
 ) -> Result<MergeActionResultDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     let merged_count = guard.resolve_conflict_with_selection(&group_id, selection)?;
     Ok(MergeActionResultDto {
         merged_count,
@@ -230,64 +281,64 @@ fn resolve_conflict_with_selection(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn resolve_conflict_keep_all(
     group_id: String,
     state: State<'_, AppState>,
 ) -> Result<VaultSnapshotDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     guard.resolve_conflict_keep_all(&group_id)?;
     Ok(guard.build_snapshot())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn undo_last_action(state: State<'_, AppState>) -> Result<VaultSnapshotDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     guard.undo();
     Ok(guard.build_snapshot())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn update_item(
     item_id: String,
     patch: UpdateItemPatchDto,
     state: State<'_, AppState>,
 ) -> Result<VaultSnapshotDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     guard.update_item(&item_id, patch)?;
     Ok(guard.build_snapshot())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_item(item_id: String, state: State<'_, AppState>) -> Result<VaultSnapshotDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     guard.delete_item(&item_id)?;
     Ok(guard.build_snapshot())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_items(
     item_ids: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<VaultSnapshotDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     guard.delete_items(&item_ids)?;
     Ok(guard.build_snapshot())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn upgrade_item_to_https(
     item_id: String,
     state: State<'_, AppState>,
 ) -> Result<VaultSnapshotDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     guard.upgrade_item_uris_to_https(&item_id)?;
     Ok(guard.build_snapshot())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn upgrade_all_items_to_https(state: State<'_, AppState>) -> Result<MergeActionResultDto, String> {
-    let mut guard = state.lock_session()?;
+    let mut guard = state.lock_session_for_edit()?;
     let (upgraded_items, _upgraded_uris) = guard.upgrade_all_items_uris_to_https();
     Ok(MergeActionResultDto {
         merged_count: upgraded_items,
@@ -390,7 +441,7 @@ fn clear_clipboard_if_matching(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_bitwarden_json(
     output_path: String,
     state: State<'_, AppState>,
@@ -418,24 +469,52 @@ async fn scan_password_breaches(state: State<'_, AppState>) -> Result<VaultSnaps
 // Phase 2: Native Bitwarden / Vaultwarden Direct Sync Commands
 // ============================================================================
 
+/// Refuses (unless `discard_local_changes`) when un-written edits/merges on pulled server items
+/// exist: the refresh replaces every server-sourced item and clears undo, so they would be lost.
+fn ensure_no_pending_changes(
+    conn: &BitwardenConnection,
+    state: &AppState,
+    discard_local_changes: bool,
+) -> Result<(), String> {
+    if discard_local_changes {
+        return Ok(());
+    }
+    let pending = bitwarden::pending_server_change_count(conn, &*state.lock_session()?);
+    if pending > 0 {
+        return Err(format!(
+            "本地有 {pending} 项针对云端条目的修改尚未回写，重新拉取会丢弃这些修改。请先回写，或确认放弃后再拉取。"
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `(status, snapshot, reconnect_kept_count)`.
 async fn pull_and_refresh_session(
     conn: &mut BitwardenConnection,
     state: &AppState,
-) -> Result<(SyncConnectionStatusDto, VaultSnapshotDto), String> {
+) -> Result<(SyncConnectionStatusDto, VaultSnapshotDto, usize), String> {
     let prev_source_id = conn.source_id.clone();
     let parsed = bitwarden::pull_sync(conn).await?;
     let connection = conn.status_dto();
 
-    let snapshot = {
+    let (snapshot, kept) = {
         let mut session_guard = state.lock_session()?;
-        if let Some(old_sid) = prev_source_id {
-            session_guard.remove_source(&old_sid);
-        }
         session_guard.add_parsed_file(parsed);
-        session_guard.build_snapshot()
+        let kept = match prev_source_id {
+            // Re-pull on a live connection: the guard in the callers already ensured that no
+            // un-written local work is lost by replacing the previous pull.
+            Some(old_sid) => {
+                session_guard.remove_source(&old_sid);
+                0
+            }
+            // First pull of a new connection: reconcile with this account's pull from an
+            // earlier connection instead of keeping two copies of every server cipher.
+            None => bitwarden::reconcile_previous_cloud_source(conn, &mut session_guard),
+        };
+        (session_guard.build_snapshot(), kept)
     };
 
-    Ok((connection, snapshot))
+    Ok((connection, snapshot, kept))
 }
 
 #[tauri::command]
@@ -474,14 +553,9 @@ async fn sync_login(
             status: "two_factor_required".to_string(),
             two_factor_providers: providers,
             connection: SyncConnectionStatusDto {
-                connected: false,
                 server_url,
                 email,
-                last_synced_at: None,
-                pulled_login_count: 0,
-                org_skipped_count: 0,
-                trashed_items: Vec::new(),
-                missing_uri_checksum_count: 0,
+                ..bitwarden::disconnected_status()
             },
         }),
         LoginAttemptOutcome::Authenticated(conn) => {
@@ -498,15 +572,22 @@ async fn sync_login(
 }
 
 #[tauri::command]
-async fn sync_pull(state: State<'_, AppState>) -> Result<SyncPullResponseDto, String> {
+async fn sync_pull(
+    discard_local_changes: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<SyncPullResponseDto, String> {
     let mut conn_guard = state.sync_conn.lock().await;
     let conn = conn_guard
         .as_mut()
         .ok_or_else(|| "尚未连接 Bitwarden / Vaultwarden 服务器".to_string())?;
-    let (connection, snapshot) = pull_and_refresh_session(conn, &state).await?;
+    ensure_no_pending_changes(conn, &state, discard_local_changes.unwrap_or(false))?;
+    let _sync = state.begin_sync()?;
+    let (connection, snapshot, reconnect_kept_count) =
+        pull_and_refresh_session(conn, &state).await?;
     Ok(SyncPullResponseDto {
         connection,
         snapshot,
+        reconnect_kept_count,
     })
 }
 
@@ -520,25 +601,31 @@ async fn sync_preview_diff(state: State<'_, AppState>) -> Result<SyncDiffPlanDto
     Ok(bitwarden::compute_sync_diff(conn, &session_guard))
 }
 
-#[tauri::command]
-async fn sync_execute_writeback(
-    backup_dir: Option<String>,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<SyncWritebackResponseDto, String> {
-    let resolved_backup_dir = match backup_dir.filter(|s| !s.trim().is_empty()) {
+/// User-chosen backup directory, or `<app local data>/presync-backups` by default.
+fn resolve_backup_dir(backup_dir: Option<String>, app: &AppHandle) -> PathBuf {
+    match backup_dir.filter(|s| !s.trim().is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => app
             .path()
             .app_local_data_dir()
             .unwrap_or_else(|_| std::env::temp_dir().join("vaultmerge"))
             .join("presync-backups"),
-    };
+    }
+}
+
+#[tauri::command]
+async fn sync_execute_writeback(
+    backup_dir: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SyncWritebackResponseDto, String> {
+    let resolved_backup_dir = resolve_backup_dir(backup_dir, &app);
 
     let mut conn_guard = state.sync_conn.lock().await;
     let conn = conn_guard
         .as_mut()
         .ok_or_else(|| "尚未连接 Bitwarden / Vaultwarden 服务器".to_string())?;
+    let _sync = state.begin_sync()?;
 
     let result =
         bitwarden::execute_sync_writeback(conn, &state.session, &resolved_backup_dir).await?;
@@ -558,22 +645,15 @@ async fn sync_repair_uri_checksums(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SyncWritebackResponseDto, String> {
-    let resolved_backup_dir = match backup_dir.filter(|s| !s.trim().is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => app
-            .path()
-            .app_local_data_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("vaultmerge"))
-            .join("presync-backups"),
-    };
+    let resolved_backup_dir = resolve_backup_dir(backup_dir, &app);
 
     let mut conn_guard = state.sync_conn.lock().await;
     let conn = conn_guard
         .as_mut()
         .ok_or_else(|| "尚未连接 Bitwarden / Vaultwarden 服务器".to_string())?;
+    let _sync = state.begin_sync()?;
 
-    let result =
-        bitwarden::repair_missing_uri_checksums(conn, &state.session, &resolved_backup_dir).await?;
+    let result = bitwarden::repair_missing_uri_checksums(conn, &resolved_backup_dir).await?;
     let connection = conn.status_dto();
     let snapshot = state.lock_session()?.build_snapshot();
 
@@ -587,15 +667,20 @@ async fn sync_repair_uri_checksums(
 #[tauri::command]
 async fn sync_restore_trash(
     server_ids: Vec<String>,
+    discard_local_changes: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<SyncRestoreTrashResponseDto, String> {
     let mut conn_guard = state.sync_conn.lock().await;
     let conn = conn_guard
         .as_mut()
         .ok_or_else(|| "尚未连接 Bitwarden / Vaultwarden 服务器".to_string())?;
+    // Checked before restoring: the restore itself succeeds on the server, and the refresh that
+    // follows is what would discard local work.
+    ensure_no_pending_changes(conn, &state, discard_local_changes.unwrap_or(false))?;
+    let _sync = state.begin_sync()?;
 
     let result = bitwarden::restore_trashed_ciphers(conn, server_ids).await?;
-    let (connection, snapshot) = pull_and_refresh_session(conn, &state).await?;
+    let (connection, snapshot, _) = pull_and_refresh_session(conn, &state).await?;
 
     Ok(SyncRestoreTrashResponseDto {
         result,

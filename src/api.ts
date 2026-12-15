@@ -4,8 +4,10 @@ import type {
   ConflictMergeSelection,
   ExportSummaryDto,
   LoginResponseDto,
+  MaskedItemDto,
   MergeActionResultDto,
   RevealedSecretDto,
+  SecurityAuditDto,
   SourceKind,
   SyncConnectionStatusDto,
   SyncDiffPlanDto,
@@ -19,8 +21,88 @@ import type {
   VaultSnapshotDto,
 } from "./types";
 
+// ---------------------------------------------------------------------------
+// Snapshot wire format: Rust serializes every masked item once in `items`, and groups / audit
+// lists reference them by ID (embedding copies made a 2000-item snapshot ~1.2 MB per action).
+// `hydrateSnapshot` rebuilds the view-model shape from ./types, so components keep reading
+// `group.items` / `entry.item`, and all groups share the same item objects.
+// ---------------------------------------------------------------------------
+type WithItemIds<T> = Omit<T, "items"> & { itemIds: string[] };
+type WithItemId<T> = Omit<T, "item"> & { itemId: string };
+type AuditWire = Omit<
+  SecurityAuditDto,
+  "reuseGroups" | "weakItems" | "breachedItems" | "unsecuredItems" | "missing2faItems"
+> & {
+  reuseGroups: WithItemIds<SecurityAuditDto["reuseGroups"][number]>[];
+  weakItems: WithItemId<SecurityAuditDto["weakItems"][number]>[];
+  breachedItems: WithItemId<SecurityAuditDto["breachedItems"][number]>[];
+  unsecuredItems: WithItemId<SecurityAuditDto["unsecuredItems"][number]>[];
+  missing2faItems: WithItemId<SecurityAuditDto["missing2faItems"][number]>[];
+};
+type VaultSnapshotWire = Omit<
+  VaultSnapshotDto,
+  "exactDuplicateGroups" | "conflictGroups" | "siteClusters" | "audit"
+> & {
+  items: MaskedItemDto[];
+  exactDuplicateGroups: WithItemIds<VaultSnapshotDto["exactDuplicateGroups"][number]>[];
+  conflictGroups: WithItemIds<VaultSnapshotDto["conflictGroups"][number]>[];
+  siteClusters: WithItemIds<VaultSnapshotDto["siteClusters"][number]>[];
+  audit: AuditWire;
+};
+type WithSnapshotWire<T extends { snapshot: VaultSnapshotDto }> = Omit<T, "snapshot"> & {
+  snapshot: VaultSnapshotWire;
+};
+
+function hydrateSnapshot(wire: VaultSnapshotWire): VaultSnapshotDto {
+  const { items, exactDuplicateGroups, conflictGroups, siteClusters, audit, ...rest } = wire;
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const resolve = (id: string): MaskedItemDto => {
+    const item = byId.get(id);
+    // A dangling reference means a backend bug; failing loudly beats rendering a partial group.
+    if (!item) throw new Error(`快照数据不一致：引用了不存在的条目 ${id}`);
+    return item;
+  };
+  const withItems = <T extends { itemIds: string[] }>({ itemIds, ...group }: T) => ({
+    ...group,
+    items: itemIds.map(resolve),
+  });
+  const withItem = <T extends { itemId: string }>({ itemId, ...entry }: T) => ({
+    ...entry,
+    item: resolve(itemId),
+  });
+  return {
+    ...rest,
+    exactDuplicateGroups: exactDuplicateGroups.map(withItems),
+    conflictGroups: conflictGroups.map(withItems),
+    siteClusters: siteClusters.map(withItems),
+    audit: {
+      ...audit,
+      reuseGroups: audit.reuseGroups.map(withItems),
+      weakItems: audit.weakItems.map(withItem),
+      breachedItems: audit.breachedItems.map(withItem),
+      unsecuredItems: audit.unsecuredItems.map(withItem),
+      missing2faItems: audit.missing2faItems.map(withItem),
+    },
+  };
+}
+
+async function invokeSnapshot(
+  cmd: string,
+  args?: Record<string, unknown>
+): Promise<VaultSnapshotDto> {
+  return hydrateSnapshot(await invoke<VaultSnapshotWire>(cmd, args));
+}
+
+async function invokeWithSnapshot<T extends { snapshot: VaultSnapshotDto }>(
+  cmd: string,
+  args?: Record<string, unknown>
+): Promise<T> {
+  const res = await invoke<WithSnapshotWire<T>>(cmd, args);
+  return { ...res, snapshot: hydrateSnapshot(res.snapshot) } as T;
+}
+
 export async function getSnapshot(): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("get_snapshot");
+  return invokeSnapshot("get_snapshot");
 }
 
 export async function pickVaultFiles(multiple: boolean): Promise<string[]> {
@@ -59,7 +141,7 @@ export async function importVaultFiles(
   sourceKind: SourceKind | null,
   isPrimary: boolean
 ): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("import_vault_files", {
+  return invokeSnapshot("import_vault_files", {
     paths,
     sourceKind,
     isPrimary,
@@ -105,27 +187,27 @@ export async function clearTotpImportPreview(): Promise<void> {
 export async function applyTotpImports(
   decisions: TotpImportDecisionDto[]
 ): Promise<TotpImportApplyResponseDto> {
-  return invoke<TotpImportApplyResponseDto>("apply_totp_imports", {
+  return invokeWithSnapshot<TotpImportApplyResponseDto>("apply_totp_imports", {
     decisions,
   });
 }
 
 export async function removeSource(sourceId: string): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("remove_source", { sourceId });
+  return invokeSnapshot("remove_source", { sourceId });
 }
 
 export async function clearSession(): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("clear_session");
+  return invokeSnapshot("clear_session");
 }
 
 export async function autoMergeAllDuplicates(): Promise<MergeActionResultDto> {
-  return invoke<MergeActionResultDto>("auto_merge_all_duplicates");
+  return invokeWithSnapshot<MergeActionResultDto>("auto_merge_all_duplicates");
 }
 
 export async function autoMergeDuplicateGroup(
   groupId: string
 ): Promise<MergeActionResultDto> {
-  return invoke<MergeActionResultDto>("auto_merge_duplicate_group", {
+  return invokeWithSnapshot<MergeActionResultDto>("auto_merge_duplicate_group", {
     groupId,
   });
 }
@@ -134,7 +216,7 @@ export async function resolveConflictWithSelection(
   groupId: string,
   selection: ConflictMergeSelection
 ): Promise<MergeActionResultDto> {
-  return invoke<MergeActionResultDto>("resolve_conflict_with_selection", {
+  return invokeWithSnapshot<MergeActionResultDto>("resolve_conflict_with_selection", {
     groupId,
     selection,
   });
@@ -143,26 +225,26 @@ export async function resolveConflictWithSelection(
 export async function resolveConflictKeepAll(
   groupId: string
 ): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("resolve_conflict_keep_all", { groupId });
+  return invokeSnapshot("resolve_conflict_keep_all", { groupId });
 }
 
 export async function undoLastAction(): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("undo_last_action");
+  return invokeSnapshot("undo_last_action");
 }
 
 export async function updateItem(
   itemId: string,
   patch: UpdateItemPatch
 ): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("update_item", { itemId, patch });
+  return invokeSnapshot("update_item", { itemId, patch });
 }
 
 export async function deleteItem(itemId: string): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("delete_item", { itemId });
+  return invokeSnapshot("delete_item", { itemId });
 }
 
 export async function deleteItems(itemIds: string[]): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("delete_items", { itemIds });
+  return invokeSnapshot("delete_items", { itemIds });
 }
 
 export async function revealItemSecret(
@@ -185,17 +267,17 @@ export async function exportBitwardenJson(
 }
 
 export async function scanPasswordBreaches(): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("scan_password_breaches");
+  return invokeSnapshot("scan_password_breaches");
 }
 
 export async function upgradeItemToHttps(
   itemId: string
 ): Promise<VaultSnapshotDto> {
-  return invoke<VaultSnapshotDto>("upgrade_item_to_https", { itemId });
+  return invokeSnapshot("upgrade_item_to_https", { itemId });
 }
 
 export async function upgradeAllItemsToHttps(): Promise<MergeActionResultDto> {
-  return invoke<MergeActionResultDto>("upgrade_all_items_to_https");
+  return invokeWithSnapshot<MergeActionResultDto>("upgrade_all_items_to_https");
 }
 
 export async function pickBackupDirectory(): Promise<string | null> {
@@ -222,8 +304,16 @@ export async function syncLogin(params: {
   return invoke<LoginResponseDto>("sync_login", params);
 }
 
-export async function syncPull(): Promise<SyncPullResponseDto> {
-  return invoke<SyncPullResponseDto>("sync_pull");
+/**
+ * The backend refuses to pull while local edits to pulled server items are not written back,
+ * because the refresh would discard them. Pass `discardLocalChanges` only after the user agreed.
+ */
+export async function syncPull(
+  discardLocalChanges = false
+): Promise<SyncPullResponseDto> {
+  return invokeWithSnapshot<SyncPullResponseDto>("sync_pull", {
+    discardLocalChanges,
+  });
 }
 
 export async function syncPreviewDiff(): Promise<SyncDiffPlanDto> {
@@ -233,7 +323,7 @@ export async function syncPreviewDiff(): Promise<SyncDiffPlanDto> {
 export async function syncExecuteWriteback(
   backupDir: string | null
 ): Promise<SyncWritebackResponseDto> {
-  return invoke<SyncWritebackResponseDto>("sync_execute_writeback", {
+  return invokeWithSnapshot<SyncWritebackResponseDto>("sync_execute_writeback", {
     backupDir,
   });
 }
@@ -241,16 +331,19 @@ export async function syncExecuteWriteback(
 export async function syncRepairUriChecksums(
   backupDir: string | null
 ): Promise<SyncWritebackResponseDto> {
-  return invoke<SyncWritebackResponseDto>("sync_repair_uri_checksums", {
+  return invokeWithSnapshot<SyncWritebackResponseDto>("sync_repair_uri_checksums", {
     backupDir,
   });
 }
 
+/** Restoring re-pulls afterwards; same pending-changes rule as `syncPull`. */
 export async function syncRestoreTrash(
-  serverIds: string[]
+  serverIds: string[],
+  discardLocalChanges = false
 ): Promise<SyncRestoreTrashResponseDto> {
-  return invoke<SyncRestoreTrashResponseDto>("sync_restore_trash", {
+  return invokeWithSnapshot<SyncRestoreTrashResponseDto>("sync_restore_trash", {
     serverIds,
+    discardLocalChanges,
   });
 }
 

@@ -83,6 +83,8 @@ const DISCONNECTED_SYNC: SyncConnectionStatusDto = {
   lastSyncedAt: null,
   pulledLoginCount: 0,
   orgSkippedCount: 0,
+  undecryptableSkippedCount: 0,
+  firstDecryptError: null,
   trashedItems: [],
   missingUriChecksumCount: 0,
 };
@@ -166,99 +168,106 @@ export function App() {
       .catch(() => {});
   }, [applySnapshot]);
 
+  /**
+   * Runs a backend action under the shared busy flag and shows failures as an error toast.
+   * Resolves to the action's result, or `undefined` if it failed (already reported).
+   * `rethrow` lets callers such as the edit modal keep the dialog open on failure.
+   */
+  const runAction = useCallback(
+    async <T,>(
+      action: () => Promise<T>,
+      opts: { errorPrefix?: string; rethrow?: boolean } = {}
+    ): Promise<T | undefined> => {
+      setBusy(true);
+      try {
+        return await action();
+      } catch (e) {
+        notify(`${opts.errorPrefix ?? ""}${String(e)}`, "error");
+        if (opts.rethrow) throw e;
+        return undefined;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [notify]
+  );
+
   const handleImportPaths = useCallback(
     async (
       paths: string[],
       sourceKind: SourceKind | null,
       isPrimary: boolean
     ) => {
-      setBusy(true);
-      try {
-        const next = await importVaultFiles(paths, sourceKind, isPrimary);
-        applySnapshot(next);
-        notify(
-          `成功导入 ${paths.length} 个文件，当前共 ${next.totalLoginItems} 条登录与 ${next.nonLoginCount} 条非登录项`,
-          "success"
-        );
-      } catch (e) {
-        notify(String(e), "error");
-      } finally {
-        setBusy(false);
-      }
+      const next = await runAction(() =>
+        importVaultFiles(paths, sourceKind, isPrimary)
+      );
+      if (next === undefined) return;
+      applySnapshot(next);
+      notify(
+        `成功导入 ${paths.length} 个文件，当前共 ${next.totalLoginItems} 条登录与 ${next.nonLoginCount} 条非登录项`,
+        "success"
+      );
     },
-    [applySnapshot, notify]
+    [runAction, applySnapshot, notify]
   );
 
   const handleRemoveSource = useCallback(
     async (sourceId: string) => {
-      setBusy(true);
-      try {
-        const next = await removeSource(sourceId);
-        applySnapshot(next);
-        notify("已移除该数据源并重新计算查重结果", "info");
-      } catch (e) {
-        notify(String(e), "error");
-      } finally {
-        setBusy(false);
-      }
+      const next = await runAction(() => removeSource(sourceId));
+      if (next === undefined) return;
+      applySnapshot(next);
+      // Removing the cloud source disconnects on the backend; refresh so the UI matches.
+      const status = await syncGetStatus().catch(() => DISCONNECTED_SYNC);
+      const disconnected = syncConn.connected && !status.connected;
+      setSyncConn(status);
+      notify(
+        disconnected
+          ? "已移除云端数据源，并同时断开连接、擦除密钥（避免下次回写把整个云端库移入回收站）"
+          : "已移除该数据源并重新计算查重结果",
+        "info"
+      );
     },
-    [applySnapshot, notify]
+    [runAction, applySnapshot, notify, syncConn.connected]
   );
 
   const handleAutoMergeAll = useCallback(async () => {
-    setBusy(true);
-    try {
-      const res = await autoMergeAllDuplicates();
-      applySnapshot(res.snapshot);
-      notify(
-        `已无损自动合并 ${res.mergedCount} 条完全重复项（支持随时撤销）`,
-        "success"
-      );
-    } catch (e) {
-      notify(String(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  }, [applySnapshot, notify]);
+    const res = await runAction(autoMergeAllDuplicates);
+    if (res === undefined) return;
+    applySnapshot(res.snapshot);
+    notify(
+      `已无损自动合并 ${res.mergedCount} 条完全重复项（支持随时撤销）`,
+      "success"
+    );
+  }, [runAction, applySnapshot, notify]);
 
   const handleAutoMergeGroup = useCallback(
     async (groupId: string) => {
-      setBusy(true);
-      try {
-        const res = await autoMergeDuplicateGroup(groupId);
-        applySnapshot(res.snapshot);
-        notify(`已无损合并该组 ${res.mergedCount} 条重复副本`, "success");
-      } catch (e) {
-        notify(String(e), "error");
-      } finally {
-        setBusy(false);
-      }
+      const res = await runAction(() => autoMergeDuplicateGroup(groupId));
+      if (res === undefined) return;
+      applySnapshot(res.snapshot);
+      notify(`已无损合并该组 ${res.mergedCount} 条重复副本`, "success");
     },
-    [applySnapshot, notify]
+    [runAction, applySnapshot, notify]
   );
 
   const handleResolveWithSelection = useCallback(
     async (groupId: string, selection: ConflictMergeSelection) => {
-      setBusy(true);
-      try {
-        const res = await resolveConflictWithSelection(groupId, selection);
-        applySnapshot(res.snapshot);
-        if (groupId === "manual") {
-          setManualMergeIds([]);
-        }
-        notify(
-          `已按最终选定字段完成合并（清理 ${res.mergedCount} 条冗余${
-            selection.mergeMetadata ? "，其余密码与 Passkey/URL 已无损归档保留" : ""
-          }）`,
-          "success"
-        );
-      } catch (e) {
-        notify(String(e), "error");
-      } finally {
-        setBusy(false);
+      const res = await runAction(() =>
+        resolveConflictWithSelection(groupId, selection)
+      );
+      if (res === undefined) return;
+      applySnapshot(res.snapshot);
+      if (groupId === "manual") {
+        setManualMergeIds([]);
       }
+      notify(
+        `已按最终选定字段完成合并（清理 ${res.mergedCount} 条冗余${
+          selection.mergeMetadata ? "，其余密码与 Passkey/URL 已无损归档保留" : ""
+        }）`,
+        "success"
+      );
     },
-    [applySnapshot, notify]
+    [runAction, applySnapshot, notify]
   );
 
   const handleOpenManualMerge = useCallback((items: MaskedItemDto[]) => {
@@ -269,110 +278,77 @@ export function App() {
 
   const handleResolveKeepAll = useCallback(
     async (groupId: string) => {
-      setBusy(true);
-      try {
-        const next = await resolveConflictKeepAll(groupId);
-        applySnapshot(next);
-        notify("已将该冲突组标记为分别保留", "info");
-      } catch (e) {
-        notify(String(e), "error");
-      } finally {
-        setBusy(false);
-      }
+      const next = await runAction(() => resolveConflictKeepAll(groupId));
+      if (next === undefined) return;
+      applySnapshot(next);
+      notify("已将该冲突组标记为分别保留", "info");
     },
-    [applySnapshot, notify]
+    [runAction, applySnapshot, notify]
   );
 
   const handleUndo = useCallback(async () => {
-    setBusy(true);
-    try {
-      const next = await undoLastAction();
-      applySnapshot(next);
-      notify("已撤销上一步操作", "info");
-    } catch (e) {
-      notify(String(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  }, [applySnapshot, notify]);
+    const next = await runAction(undoLastAction);
+    if (next === undefined) return;
+    applySnapshot(next);
+    notify("已撤销上一步操作", "info");
+  }, [runAction, applySnapshot, notify]);
 
   const handleSaveEditedItem = useCallback(
     async (itemId: string, patch: UpdateItemPatch) => {
-      setBusy(true);
-      try {
-        const next = await updateItem(itemId, patch);
-        applySnapshot(next);
-        notify(`已更新「${patch.name}」（可随时撤销）`, "success");
-      } catch (e) {
-        notify(String(e), "error");
-        throw e;
-      } finally {
-        setBusy(false);
-      }
+      const next = await runAction(() => updateItem(itemId, patch), {
+        rethrow: true,
+      });
+      if (next === undefined) return;
+      applySnapshot(next);
+      notify(`已更新「${patch.name}」（可随时撤销）`, "success");
     },
-    [applySnapshot, notify]
+    [runAction, applySnapshot, notify]
   );
 
   const handleDeleteItem = useCallback(
     async (item: MaskedItemDto) => {
-      setBusy(true);
-      try {
-        const next = await deleteItem(item.id);
-        applySnapshot(next);
-        notify(
-          `已删除「${item.name}」（可点右上角「撤销」恢复；云端同步将移入回收站）`,
-          "info"
-        );
-      } catch (e) {
-        notify(String(e), "error");
-      } finally {
-        setBusy(false);
-      }
+      const next = await runAction(() => deleteItem(item.id));
+      if (next === undefined) return;
+      applySnapshot(next);
+      notify(
+        `已删除「${item.name}」（可点右上角「撤销」恢复；云端同步将移入回收站）`,
+        "info"
+      );
     },
-    [applySnapshot, notify]
+    [runAction, applySnapshot, notify]
   );
 
   const handleDeleteItemsBatch = useCallback(
     async (itemIds: string[], label: string) => {
       if (itemIds.length === 0) return;
-      setBusy(true);
-      try {
-        const next = await deleteItems(itemIds);
-        applySnapshot(next);
-        notify(
-          `已删除 ${label}（共 ${itemIds.length} 条，可点右上角「撤销」一键恢复；云端同步将移入回收站）`,
-          "info"
-        );
-      } catch (e) {
-        notify(String(e), "error");
-      } finally {
-        setBusy(false);
-      }
+      const next = await runAction(() => deleteItems(itemIds));
+      if (next === undefined) return;
+      applySnapshot(next);
+      notify(
+        `已删除 ${label}（共 ${itemIds.length} 条，可点右上角「撤销」一键恢复；云端同步将移入回收站）`,
+        "info"
+      );
     },
-    [applySnapshot, notify]
+    [runAction, applySnapshot, notify]
   );
 
   const handleClearSession = useCallback(async () => {
-    setBusy(true);
-    try {
-      const next = await clearSession();
-      applySnapshot(next);
-      setSyncConn(DISCONNECTED_SYNC);
-      setManualMergeIds([]);
-      setEditingItem(null);
-      notify("已擦除 Rust 后端敏感内存、云端密钥并重置当前会话", "success");
-    } catch (e) {
-      notify(String(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  }, [applySnapshot, notify]);
+    const next = await runAction(clearSession);
+    if (next === undefined) return;
+    applySnapshot(next);
+    setSyncConn(DISCONNECTED_SYNC);
+    setManualMergeIds([]);
+    setEditingItem(null);
+    notify("已擦除 Rust 后端敏感内存、云端密钥并重置当前会话", "success");
+  }, [runAction, applySnapshot, notify]);
 
   const handleScanBreaches = useCallback(async () => {
-    setBusy(true);
     setScanningBreaches(true);
     try {
-      const next = await scanPasswordBreaches();
+      const next = await runAction(scanPasswordBreaches, {
+        errorPrefix: "泄露密码检测失败: ",
+      });
+      if (next === undefined) return;
       applySnapshot(next);
       if (!next.audit.breachCheckedAt) {
         return;
@@ -389,72 +365,51 @@ export function App() {
           "success"
         );
       }
-    } catch (e) {
-      notify(`泄露密码检测失败: ${String(e)}`, "error");
     } finally {
       setScanningBreaches(false);
-      setBusy(false);
     }
-  }, [applySnapshot, notify]);
+  }, [runAction, applySnapshot, notify]);
 
   const handleUpgradeToHttps = useCallback(
     async (item: MaskedItemDto) => {
-      setBusy(true);
-      try {
-        const next = await upgradeItemToHttps(item.id);
-        applySnapshot(next);
-        notify(
-          `已将「${item.name}」的公网 HTTP 网址升级为 HTTPS（可随时撤销）`,
-          "success"
-        );
-      } catch (e) {
-        notify(String(e), "error");
-      } finally {
-        setBusy(false);
-      }
+      const next = await runAction(() => upgradeItemToHttps(item.id));
+      if (next === undefined) return;
+      applySnapshot(next);
+      notify(
+        `已将「${item.name}」的公网 HTTP 网址升级为 HTTPS（可随时撤销）`,
+        "success"
+      );
     },
-    [applySnapshot, notify]
+    [runAction, applySnapshot, notify]
   );
 
   const handleUpgradeAllToHttps = useCallback(async () => {
-    setBusy(true);
-    try {
-      const res = await upgradeAllItemsToHttps();
-      applySnapshot(res.snapshot);
-      if (res.mergedCount > 0) {
-        notify(
-          `已将 ${res.mergedCount} 条记录的公网 HTTP 网址全部升级为 HTTPS（支持一键撤销）`,
-          "success"
-        );
-      } else {
-        notify("没有需要升级的公网 HTTP 网址", "info");
-      }
-    } catch (e) {
-      notify(String(e), "error");
-    } finally {
-      setBusy(false);
+    const res = await runAction(upgradeAllItemsToHttps);
+    if (res === undefined) return;
+    applySnapshot(res.snapshot);
+    if (res.mergedCount > 0) {
+      notify(
+        `已将 ${res.mergedCount} 条记录的公网 HTTP 网址全部升级为 HTTPS（支持一键撤销）`,
+        "success"
+      );
+    } else {
+      notify("没有需要升级的公网 HTTP 网址", "info");
     }
-  }, [applySnapshot, notify]);
+  }, [runAction, applySnapshot, notify]);
 
   const handleExport = useCallback(async () => {
     const targetPath = await pickExportPath();
     if (!targetPath) return;
 
-    setBusy(true);
-    try {
-      const summary = await exportBitwardenJson(targetPath);
-      notify(
-        `导出成功：${summary.exportedLogins} 条登录 + ${summary.exportedNonLogins} 条非登录 + ${summary.exportedFolders} 个文件夹${
-          summary.permissionsRestricted ? "（已设置 0600 权限）" : ""
-        }`,
-        "success"
-      );
-    } catch (e) {
-      notify(String(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  }, [notify]);
+    const summary = await runAction(() => exportBitwardenJson(targetPath));
+    if (summary === undefined) return;
+    notify(
+      `导出成功：${summary.exportedLogins} 条登录 + ${summary.exportedNonLogins} 条非登录 + ${summary.exportedFolders} 个文件夹${
+        summary.permissionsRestricted ? "（已设置 0600 权限）" : ""
+      }`,
+      "success"
+    );
+  }, [runAction, notify]);
 
   const totalPendingIssues =
     snapshot.conflictGroups.length + snapshot.exactDuplicateGroups.length;

@@ -23,30 +23,32 @@ interface ItemEditModalProps {
   busy: boolean;
 }
 
+/** Uniform random integer in [0, n) via rejection sampling (no modulo bias). */
+function randomIndex(n: number): number {
+  // Largest multiple of n that fits in 2^32; values at or above it are redrawn.
+  const limit = 2 ** 32 - (2 ** 32 % n);
+  const buf = new Uint32Array(1);
+  do {
+    crypto.getRandomValues(buf);
+  } while (buf[0] >= limit);
+  return buf[0] % n;
+}
+
 function generateStrongPassword(length = 20): string {
   const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
   const lower = "abcdefghijkmnopqrstuvwxyz";
   const digits = "23456789";
   const symbols = "!@#$%^&*-_=+";
   const all = upper + lower + digits + symbols;
+  const pick = (set: string) => set[randomIndex(set.length)];
 
-  const bytes = new Uint32Array(length);
-  crypto.getRandomValues(bytes);
-
-  const chars: string[] = [
-    upper[bytes[0] % upper.length],
-    lower[bytes[1] % lower.length],
-    digits[bytes[2] % digits.length],
-    symbols[bytes[3] % symbols.length],
-  ];
+  const chars: string[] = [pick(upper), pick(lower), pick(digits), pick(symbols)];
   for (let i = 4; i < length; i++) {
-    chars.push(all[bytes[i] % all.length]);
+    chars.push(pick(all));
   }
   // Fisher-Yates shuffle using crypto RNG
-  const shuf = new Uint32Array(length);
-  crypto.getRandomValues(shuf);
   for (let i = chars.length - 1; i > 0; i--) {
-    const j = shuf[i] % (i + 1);
+    const j = randomIndex(i + 1);
     [chars[i], chars[j]] = [chars[j], chars[i]];
   }
   return chars.join("");

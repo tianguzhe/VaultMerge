@@ -43,12 +43,16 @@ interface ConflictsDiffViewProps {
 function pickSmartDefaults(items: MaskedItemDto[]): ConflictMergeSelection {
   const first = items[0];
 
-  // Base item: prefer primary vault item with Passkey/TOTP/username
+  // Base item: never an organization item when a personal one exists (the backend rejects it:
+  // sync skips org items, so merged data would not reach the server). Then prefer primary
+  // vault items with Passkey / username.
+  const personal = items.filter((i) => !i.isOrganizationItem);
+  const baseCandidates = personal.length > 0 ? personal : items;
   const base =
-    items.find((i) => i.isFromPrimary && i.passkeyCount > 0) ??
-    items.find((i) => i.isFromPrimary && i.username.trim().length > 0) ??
-    items.find((i) => i.isFromPrimary) ??
-    first;
+    baseCandidates.find((i) => i.isFromPrimary && i.passkeyCount > 0) ??
+    baseCandidates.find((i) => i.isFromPrimary && i.username.trim().length > 0) ??
+    baseCandidates.find((i) => i.isFromPrimary) ??
+    baseCandidates[0];
 
   // Name: prefer primary with non-empty name
   const nameItem =

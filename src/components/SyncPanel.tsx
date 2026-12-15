@@ -71,6 +71,34 @@ export function SyncPanel({
   const [trashExpanded, setTrashExpanded] = useState(false);
   const [lastWriteback, setLastWriteback] =
     useState<SyncWritebackResultDto | null>(null);
+  // Two-click confirmation before a refresh discards un-written local edits (key = action).
+  const [discardArmed, setDiscardArmed] = useState<string | null>(null);
+  const pendingLocalChanges = diffPlan
+    ? diffPlan.updates.length + diffPlan.trashes.length
+    : 0;
+
+  useEffect(() => {
+    if (!discardArmed) return;
+    const t = window.setTimeout(() => setDiscardArmed(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [discardArmed]);
+
+  /**
+   * Returns true when the action may proceed. With pending local edits the first click only
+   * arms the confirmation; the backend re-checks and refuses unless discard was confirmed.
+   */
+  function confirmDiscardIfPending(actionKey: string, actionLabel: string): boolean {
+    if (pendingLocalChanges === 0 || discardArmed === actionKey) {
+      setDiscardArmed(null);
+      return true;
+    }
+    setDiscardArmed(actionKey);
+    onNotify(
+      `本地有 ${pendingLocalChanges} 项针对云端条目的修改尚未回写，${actionLabel}会丢弃它们。确认放弃请在 4 秒内再次点击。`,
+      "error"
+    );
+    return false;
+  }
 
   // Scrub transient login form secrets from WebView state if user leaves this view
   useEffect(() => {
@@ -140,7 +168,9 @@ export function SyncPanel({
       onConnectionChange(pulled.connection);
       onSnapshotUpdate(pulled.snapshot);
       onNotify(
-        `拉取完成：${pulled.connection.pulledLoginCount} 条个人登录已解密载入工作台`,
+        pulled.reconnectKeptCount > 0
+          ? `拉取完成：${pulled.connection.pulledLoginCount} 条个人登录已载入；上次连接中有 ${pulled.reconnectKeptCount} 条本地修改或云端已删除的条目被保留，请在下方变更清单中核对`
+          : `拉取完成：${pulled.connection.pulledLoginCount} 条个人登录已解密载入工作台`,
         "success"
       );
     } catch (err) {
@@ -151,9 +181,10 @@ export function SyncPanel({
   }
 
   async function handlePull() {
+    if (!confirmDiscardIfPending("pull", "重新拉取")) return;
     setBusy(true);
     try {
-      const pulled = await syncPull();
+      const pulled = await syncPull(pendingLocalChanges > 0);
       onConnectionChange(pulled.connection);
       onSnapshotUpdate(pulled.snapshot);
       setLastWriteback(null);
@@ -163,6 +194,9 @@ export function SyncPanel({
       );
     } catch (err) {
       onNotify(String(err), "error");
+      // The backend may have refused because of local changes the cached preview missed;
+      // refresh it so the two-click discard confirmation sees the real count.
+      void refreshDiff();
     } finally {
       setBusy(false);
     }
@@ -191,9 +225,11 @@ export function SyncPanel({
   }
 
   async function handleRestoreTrash(serverIds: string[]) {
+    const key = `restore:${serverIds.join(",")}`;
+    if (!confirmDiscardIfPending(key, "恢复后自动重新拉取")) return;
     setBusy(true);
     try {
-      const res = await syncRestoreTrash(serverIds);
+      const res = await syncRestoreTrash(serverIds, pendingLocalChanges > 0);
       onConnectionChange(res.connection);
       onSnapshotUpdate(res.snapshot);
       if (res.result.errors.length === 0) {
@@ -209,6 +245,7 @@ export function SyncPanel({
       }
     } catch (err) {
       onNotify(String(err), "error");
+      void refreshDiff(); // same reason as in handlePull
     } finally {
       setBusy(false);
     }
@@ -430,6 +467,15 @@ export function SyncPanel({
             {connection.orgSkippedCount > 0 && (
               <> · 已安全跳过组织条目 {connection.orgSkippedCount} 条</>
             )}
+            {connection.undecryptableSkippedCount > 0 && (
+              <span
+                style={{ color: "var(--amber)" }}
+                title={connection.firstDecryptError ?? undefined}
+              >
+                {" "}
+                · ⚠️ {connection.undecryptableSkippedCount} 条因解密失败已跳过（不会被回写或移入回收站）
+              </span>
+            )}
             {connection.lastSyncedAt && (
               <>
                 {" "}
@@ -445,7 +491,9 @@ export function SyncPanel({
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button className="btn btn-sm" onClick={handlePull} disabled={busy}>
             <CloudDownload size={14} />
-            重新拉取云端库
+            {discardArmed === "pull"
+              ? `再次点击：放弃 ${pendingLocalChanges} 项本地修改并拉取`
+              : "重新拉取云端库"}
           </button>
           <button className="btn btn-sm" onClick={refreshDiff} disabled={busy}>
             <RefreshCw size={14} />
@@ -736,6 +784,14 @@ export function SyncPanel({
                 />
               )}
 
+              {diffPlan.duplicateServerRefs.length > 0 && (
+                <DiffSection
+                  title={`⚠️ 同一云端条目对应多条本地记录 (${diffPlan.duplicateServerRefs.length}) — 回写已禁用，请先在「重复与冲突」页合并或删除多余副本`}
+                  badgeClass="pill-rose"
+                  items={diffPlan.duplicateServerRefs.flatMap((d) => d.localItems)}
+                />
+              )}
+
               {/* Mandatory Pre-Sync Backup + Confirmation Bar */}
               <div
                 style={{
@@ -809,7 +865,7 @@ export function SyncPanel({
 
                   <button
                     className="btn btn-primary"
-                    disabled={busy || !confirmed}
+                    disabled={busy || !confirmed || diffPlan.duplicateServerRefs.length > 0}
                     onClick={handleExecuteWriteback}
                   >
                     <CloudUpload size={15} />
@@ -848,7 +904,7 @@ function DiffSection({
       >
         {items.map((it, idx) => (
           <div
-            key={`${it.serverId ?? it.localId ?? idx}`}
+            key={`${it.localId ?? it.serverId ?? idx}`}
             style={{
               display: "flex",
               flexDirection: "column",

@@ -17,10 +17,11 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +52,10 @@ pub struct SyncConnectionStatusDto {
     pub last_synced_at: Option<String>,
     pub pulled_login_count: usize,
     pub org_skipped_count: usize,
+    /// Personal ciphers left out of the last pull because a field failed to decrypt. They are
+    /// excluded from the baseline, so writeback never updates or trashes them.
+    pub undecryptable_skipped_count: usize,
+    pub first_decrypt_error: Option<String>,
     pub trashed_items: Vec<TrashedCipherDto>,
     pub missing_uri_checksum_count: usize,
 }
@@ -96,6 +101,17 @@ pub struct SyncDiffPlanDto {
     pub unchanged_count: usize,
     pub org_skipped_count: usize,
     pub has_changes: bool,
+    /// Server ciphers referenced by more than one local item. Writeback is refused while any
+    /// exist: each copy would PUT over the other, so one copy's data would silently be lost.
+    pub duplicate_server_refs: Vec<DuplicateServerRefDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateServerRefDto {
+    pub server_id: String,
+    pub server_name: String,
+    pub local_items: Vec<SyncDiffItemDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,171 +125,153 @@ pub struct SyncWritebackResultDto {
     pub errors: Vec<String>,
 }
 
-fn sha256_opt(val: Option<&str>) -> Option<[u8; 32]> {
-    let s = val.filter(|v| !v.is_empty())?;
-    let mut hasher = Sha256::new();
-    hasher.update(s.as_bytes());
-    Some(hasher.finalize().into())
+fn non_empty(val: Option<&SecretString>) -> Option<&str> {
+    val.map(SecretString::as_str).filter(|v| !v.is_empty())
 }
 
-fn sha256_custom_fields(fields: &[CustomField]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    for f in fields {
-        hasher.update(f.name.as_deref().unwrap_or("").as_bytes());
-        hasher.update([0u8]);
-        hasher.update(f.value.as_ref().map(|v| v.as_str()).unwrap_or("").as_bytes());
-        hasher.update([0u8, f.field_type]);
-    }
-    hasher.finalize().into()
+fn passkey_ids(item: &VaultLoginItem) -> BTreeSet<&str> {
+    item.fido2_credentials
+        .iter()
+        .map(|c| c.credential_id.as_str())
+        .collect()
 }
 
-/// Canonical digest-only fingerprint of a personal login item used to detect exact changes vs
-/// server baseline without holding duplicate plaintext passwords, TOTP secrets, or notes in RAM.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CipherFingerprint {
-    pub name: String,
-    pub username: String,
-    pub password_digest: Option<[u8; 32]>,
-    pub totp_digest: Option<[u8; 32]>,
-    pub notes_digest: Option<[u8; 32]>,
-    pub folder_name: Option<String>,
-    pub favorite: bool,
-    pub uris: Vec<String>,
-    pub passkey_ids: BTreeSet<String>,
-    pub custom_fields_digest: [u8; 32],
-    pub custom_field_count: usize,
-    pub password_history_len: usize,
+fn custom_fields_key(item: &VaultLoginItem) -> Vec<(&str, &str, u8)> {
+    item.fields
+        .iter()
+        .map(|f| {
+            (
+                f.name.as_deref().unwrap_or(""),
+                f.value.as_ref().map(SecretString::as_str).unwrap_or(""),
+                f.field_type,
+            )
+        })
+        .collect()
 }
 
-impl CipherFingerprint {
-    pub fn from_login(item: &VaultLoginItem) -> Self {
-        Self {
-            name: item.name.clone(),
-            username: item.username.clone(),
-            password_digest: sha256_opt(Some(item.password.as_str())),
-            totp_digest: sha256_opt(item.totp.as_ref().map(|t| t.as_str())),
-            notes_digest: sha256_opt(item.notes.as_ref().map(|n| n.as_str())),
-            folder_name: item.folder_name.clone(),
-            favorite: item.favorite,
-            uris: item.uris.iter().map(|u| u.uri.clone()).collect(),
-            passkey_ids: item
-                .fido2_credentials
-                .iter()
-                .map(|c| c.credential_id.clone())
-                .collect(),
-            custom_fields_digest: sha256_custom_fields(&item.fields),
-            custom_field_count: item.fields.len(),
-            password_history_len: item.password_history.len(),
-        }
-    }
-
-    pub fn summary_line(&self) -> String {
-        format!(
-            "登录名: {} | 密码: {} | Passkey: {} | TOTP: {} | URL: {} | 备注: {} | 自定义字段: {}",
-            if self.username.is_empty() {
-                "无"
-            } else {
-                &self.username
-            },
-            if self.password_digest.is_some() {
-                "有"
-            } else {
-                "无"
-            },
-            self.passkey_ids.len(),
-            if self.totp_digest.is_some() { "有" } else { "无" },
-            self.uris.len(),
-            if self.notes_digest.is_some() { "有" } else { "无" },
-            self.custom_field_count,
-        )
-    }
-
-    pub fn loss_warning(&self, updated: &Self) -> Option<String> {
-        let mut lost = Vec::new();
-        if updated.passkey_ids.len() < self.passkey_ids.len() {
-            lost.push(format!(
-                "Passkey 减少 ({} → {})",
-                self.passkey_ids.len(),
-                updated.passkey_ids.len()
-            ));
-        }
-        if !self.username.is_empty() && updated.username.is_empty() {
-            lost.push("登录名变为空".to_string());
-        }
-        if self.password_digest.is_some() && updated.password_digest.is_none() {
-            lost.push("密码变为空".to_string());
-        }
-        if self.totp_digest.is_some() && updated.totp_digest.is_none() {
-            lost.push("TOTP 2FA 丢失".to_string());
-        }
-        if lost.is_empty() {
-            None
+/// One-line masked summary of a login for the sync preview (never includes secret values).
+fn login_summary_line(item: &VaultLoginItem) -> String {
+    let has = |present: bool| if present { "有" } else { "无" };
+    format!(
+        "登录名: {} | 密码: {} | Passkey: {} | TOTP: {} | URL: {} | 备注: {} | 自定义字段: {}",
+        if item.username.is_empty() {
+            "无"
         } else {
-            Some(lost.join("；"))
-        }
-    }
+            &item.username
+        },
+        has(!item.password.is_empty()),
+        item.fido2_credentials.len(),
+        has(non_empty(item.totp.as_ref()).is_some()),
+        item.uris.len(),
+        has(non_empty(item.notes.as_ref()).is_some()),
+        item.fields.len(),
+    )
+}
 
-    pub fn describe_diff(&self, updated: &Self) -> Vec<String> {
-        let mut diffs = Vec::new();
-        if self.name != updated.name {
-            diffs.push("修改名称".to_string());
-        }
-        if self.username != updated.username {
-            diffs.push("修改用户名".to_string());
-        }
-        if self.password_digest != updated.password_digest {
-            diffs.push("更新密码".to_string());
-        }
-        if self.totp_digest != updated.totp_digest {
-            if self.totp_digest.is_none() && updated.totp_digest.is_some() {
-                diffs.push("补充 TOTP 2FA".to_string());
-            } else {
-                diffs.push("更新 TOTP 2FA".to_string());
-            }
-        }
-        if self.notes_digest != updated.notes_digest {
-            diffs.push("合并/更新备注".to_string());
-        }
-        if self.folder_name != updated.folder_name {
-            diffs.push(format!(
-                "文件夹 → {}",
-                updated.folder_name.as_deref().unwrap_or("无")
-            ));
-        }
-        if self.favorite != updated.favorite {
-            diffs.push("更新收藏状态".to_string());
-        }
-        if self.uris != updated.uris {
-            if updated.uris.len() > self.uris.len() {
-                diffs.push(format!("新增 {} 个 URI", updated.uris.len() - self.uris.len()));
-            } else {
-                diffs.push("更新 URI 列表".to_string());
-            }
-        }
-        if self.passkey_ids != updated.passkey_ids {
-            diffs.push(format!("同步 Passkey（共 {} 个）", updated.passkey_ids.len()));
-        }
-        if self.custom_fields_digest != updated.custom_fields_digest {
-            diffs.push("更新自定义字段".to_string());
-        }
-        if updated.password_history_len > self.password_history_len {
-            diffs.push(format!(
-                "归档 {} 条历史密码",
-                updated.password_history_len - self.password_history_len
-            ));
-        }
-        diffs
+/// Warns when an update would drop data that exists on the server.
+fn login_loss_warning(before: &VaultLoginItem, after: &VaultLoginItem) -> Option<String> {
+    let mut lost = Vec::new();
+    let (before_keys, after_keys) = (passkey_ids(before), passkey_ids(after));
+    if after_keys.len() < before_keys.len() {
+        lost.push(format!(
+            "Passkey 减少 ({} → {})",
+            before_keys.len(),
+            after_keys.len()
+        ));
     }
+    if !before.username.is_empty() && after.username.is_empty() {
+        lost.push("登录名变为空".to_string());
+    }
+    if !before.password.is_empty() && after.password.is_empty() {
+        lost.push("密码变为空".to_string());
+    }
+    if non_empty(before.totp.as_ref()).is_some() && non_empty(after.totp.as_ref()).is_none() {
+        lost.push("TOTP 2FA 丢失".to_string());
+    }
+    if lost.is_empty() {
+        None
+    } else {
+        Some(lost.join("；"))
+    }
+}
+
+/// Lists every sync-relevant difference between the server baseline and the local item.
+/// An empty result means "unchanged": this is the single source of truth for change detection,
+/// so only fields that are written back to the server are compared (local-only metadata such as
+/// `id`, `source_id` or `site_key` is ignored). Empty and missing TOTP/notes are equivalent.
+fn login_sync_changes(before: &VaultLoginItem, after: &VaultLoginItem) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if before.name != after.name {
+        diffs.push("修改名称".to_string());
+    }
+    if before.username != after.username {
+        diffs.push("修改用户名".to_string());
+    }
+    if before.password.as_str() != after.password.as_str() {
+        diffs.push("更新密码".to_string());
+    }
+    let (before_totp, after_totp) = (
+        non_empty(before.totp.as_ref()),
+        non_empty(after.totp.as_ref()),
+    );
+    if before_totp != after_totp {
+        if before_totp.is_none() {
+            diffs.push("补充 TOTP 2FA".to_string());
+        } else {
+            diffs.push("更新 TOTP 2FA".to_string());
+        }
+    }
+    if non_empty(before.notes.as_ref()) != non_empty(after.notes.as_ref()) {
+        diffs.push("合并/更新备注".to_string());
+    }
+    if before.folder_name != after.folder_name {
+        diffs.push(format!(
+            "文件夹 → {}",
+            after.folder_name.as_deref().unwrap_or("无")
+        ));
+    }
+    if before.favorite != after.favorite {
+        diffs.push("更新收藏状态".to_string());
+    }
+    let uri_list = |item: &VaultLoginItem| -> Vec<String> {
+        item.uris.iter().map(|u| u.uri.clone()).collect()
+    };
+    if uri_list(before) != uri_list(after) {
+        if after.uris.len() > before.uris.len() {
+            diffs.push(format!(
+                "新增 {} 个 URI",
+                after.uris.len() - before.uris.len()
+            ));
+        } else {
+            diffs.push("更新 URI 列表".to_string());
+        }
+    }
+    if passkey_ids(before) != passkey_ids(after) {
+        diffs.push(format!(
+            "同步 Passkey（共 {} 个）",
+            after.fido2_credentials.len()
+        ));
+    }
+    if custom_fields_key(before) != custom_fields_key(after) {
+        diffs.push("更新自定义字段".to_string());
+    }
+    let (before_hist, after_hist) = (before.password_history.len(), after.password_history.len());
+    if after_hist > before_hist {
+        diffs.push(format!("归档 {} 条历史密码", after_hist - before_hist));
+    } else if after_hist < before_hist {
+        diffs.push(format!("移除 {} 条历史密码", before_hist - after_hist));
+    }
+    diffs
 }
 
 #[derive(Clone)]
 pub struct ServerCipherBaseline {
     pub server_id: String,
-    pub name: String,
-    pub site_display: String,
-    pub username: String,
     pub revision_date: Option<String>,
-    pub fingerprint: CipherFingerprint,
+    /// Decrypted copy of the cipher as it currently exists on the server (refreshed after each
+    /// successful writeback). `pre_sync_logins` cannot serve as the baseline: it stays frozen at
+    /// pull time for the backup, so written-back items would show up as changed again.
+    pub login: VaultLoginItem,
     pub missing_uri_checksum: bool,
 }
 
@@ -294,6 +292,8 @@ pub struct BitwardenConnection {
     pub pre_sync_logins: Vec<VaultLoginItem>,
     pub pre_sync_non_logins: Vec<NonLoginItem>,
     pub org_skipped_count: usize,
+    pub undecryptable_skipped_count: usize,
+    pub first_decrypt_error: Option<String>,
     pub trashed_items: Vec<TrashedCipherDto>,
 }
 
@@ -311,6 +311,8 @@ impl BitwardenConnection {
             last_synced_at: self.last_synced_at.clone(),
             pulled_login_count: self.baseline_ciphers.len(),
             org_skipped_count: self.org_skipped_count,
+            undecryptable_skipped_count: self.undecryptable_skipped_count,
+            first_decrypt_error: self.first_decrypt_error.clone(),
             trashed_items: self.trashed_items.clone(),
             missing_uri_checksum_count,
         }
@@ -325,6 +327,8 @@ pub fn disconnected_status() -> SyncConnectionStatusDto {
         last_synced_at: None,
         pulled_login_count: 0,
         org_skipped_count: 0,
+        undecryptable_skipped_count: 0,
+        first_decrypt_error: None,
         trashed_items: Vec::new(),
         missing_uri_checksum_count: 0,
     }
@@ -350,10 +354,12 @@ fn build_http_client() -> Result<Client, String> {
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
 
+/// Bitwarden `DeviceType` enum (bitwarden/clients `device-type.enum.ts`): must match the
+/// `desktop` client_id we send — 6 = WindowsDesktop, 7 = MacOsDesktop, 8 = LinuxDesktop.
 fn device_type_code() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "2"
+        "7"
     }
     #[cfg(target_os = "windows")]
     {
@@ -382,19 +388,50 @@ pub enum LoginAttemptOutcome {
     },
 }
 
+/// Reads KDF parameters from a prelogin response. Missing fields fall back to Bitwarden's
+/// defaults; present-but-invalid values (non-integer, or > u32::MAX, which `as u32` would have
+/// silently wrapped into a "valid" small number) are rejected. Range checks happen in
+/// `KdfParams::validate`, which `derive_master_key` always runs.
+fn parse_prelogin_kdf(pre_obj: &Map<String, Value>) -> Result<KdfParams, String> {
+    let param = |key: &str, default: u32| -> Result<u32, String> {
+        match get_json_ci(pre_obj, key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("Prelogin 返回的 KDF 参数 {key} 无效: {v}")),
+        }
+    };
+    let kdf_params = match param("kdf", 0)? {
+        0 => KdfParams::Pbkdf2Sha256 {
+            iterations: param("kdfiterations", 600_000)?,
+        },
+        1 => KdfParams::Argon2id {
+            iterations: param("kdfiterations", 3)?,
+            memory_mb: param("kdfmemory", 64)?,
+            parallelism: param("kdfparallelism", 4)?,
+        },
+        other => return Err(format!("不支持的 KDF 类型: {other}")),
+    };
+    kdf_params.validate().map_err(|e| e.to_string())?;
+    Ok(kdf_params)
+}
+
 /// Performs Bitwarden `/identity/accounts/prelogin` + `/identity/connect/token` authentication,
-/// deriving keys locally and zeroizing the master password immediately after derivation.
+/// deriving keys locally. The master password, its hash and the 2FA code are held in `Zeroizing`
+/// so they are wiped on every exit path (early returns and `?` included), not only the happy path.
 pub async fn authenticate(
     server_url_raw: &str,
     email_raw: &str,
-    mut master_password: String,
+    master_password: String,
     two_factor_provider: Option<u8>,
-    mut two_factor_token: Option<String>,
+    two_factor_token: Option<String>,
 ) -> Result<LoginAttemptOutcome, String> {
+    let master_password = Zeroizing::new(master_password);
+    let two_factor_token = two_factor_token.map(Zeroizing::new);
     let server_url = normalize_server_url(server_url_raw)?;
     let email = email_raw.trim().to_lowercase();
     if email.is_empty() || !email.contains('@') {
-        master_password.zeroize();
         return Err("请输入有效的账号邮箱".to_string());
     }
     if master_password.is_empty() {
@@ -410,91 +447,64 @@ pub async fn authenticate(
         .json(&serde_json::json!({ "email": email }))
         .send()
         .await
-        .map_err(|e| {
-            master_password.zeroize();
-            format!("连接服务器 prelogin 接口失败: {e}")
-        })?;
+        .map_err(|e| format!("连接服务器 prelogin 接口失败: {e}"))?;
 
     if !pre_resp.status().is_success() {
         let status = pre_resp.status();
         let body = pre_resp.text().await.unwrap_or_default();
-        master_password.zeroize();
         return Err(format!("Prelogin 请求失败 (HTTP {status}): {body}"));
     }
 
-    let pre_json: Value = pre_resp.json().await.map_err(|e| {
-        master_password.zeroize();
-        format!("解析 prelogin 响应失败: {e}")
-    })?;
-    let pre_obj = pre_json.as_object().ok_or_else(|| {
-        master_password.zeroize();
-        "Prelogin 响应格式无效".to_string()
-    })?;
+    let pre_json: Value = pre_resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 prelogin 响应失败: {e}"))?;
+    let pre_obj = pre_json
+        .as_object()
+        .ok_or_else(|| "Prelogin 响应格式无效".to_string())?;
+    let kdf_params = parse_prelogin_kdf(pre_obj)?;
 
-    let kdf_type = get_json_ci(pre_obj, "kdf")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let kdf_iterations = get_json_ci(pre_obj, "kdfiterations")
-        .and_then(Value::as_u64)
-        .unwrap_or(600_000) as u32;
-    let kdf_memory = get_json_ci(pre_obj, "kdfmemory")
-        .and_then(Value::as_u64)
-        .unwrap_or(64) as u32;
-    let kdf_parallelism = get_json_ci(pre_obj, "kdfparallelism")
-        .and_then(Value::as_u64)
-        .unwrap_or(4) as u32;
-
-    let kdf_params = match kdf_type {
-        0 => KdfParams::Pbkdf2Sha256 {
-            iterations: kdf_iterations,
-        },
-        1 => KdfParams::Argon2id {
-            iterations: kdf_iterations,
-            memory_mb: kdf_memory,
-            parallelism: kdf_parallelism,
-        },
-        other => {
-            master_password.zeroize();
-            return Err(format!("不支持的 KDF 类型: {other}"));
+    // 2. Derive Master Key, Master Password Hash, and Stretched Master Key locally. PBKDF2
+    // (600k rounds) / Argon2id (up to 1 GB) take ~1 s of CPU, so run on the blocking pool
+    // instead of stalling an async runtime worker.
+    let (password_hash, stretched) = tauri::async_runtime::spawn_blocking({
+        let email = email.clone();
+        move || -> Result<(Zeroizing<String>, SymmetricKey), String> {
+            let master_key = derive_master_key(&master_password, &email, &kdf_params)
+                .map_err(|e| format!("主密钥派生失败: {e}"))?;
+            let password_hash =
+                Zeroizing::new(derive_master_password_hash(&master_key, &master_password));
+            let stretched =
+                stretch_master_key(&master_key).map_err(|e| format!("主密钥扩展失败: {e}"))?;
+            Ok((password_hash, stretched))
         }
-    };
+    })
+    .await
+    .map_err(|e| format!("密钥派生任务异常: {e}"))??;
 
-    // 2. Derive Master Key, Master Password Hash, and Stretched Master Key locally
-    let master_key = derive_master_key(&master_password, &email, &kdf_params).map_err(|e| {
-        master_password.zeroize();
-        format!("主密钥派生失败: {e}")
-    })?;
-    let mut password_hash = derive_master_password_hash(&master_key, &master_password);
-    // Wipe master password from memory immediately — never retained!
-    master_password.zeroize();
-
-    let stretched = stretch_master_key(&master_key).map_err(|e| {
-        password_hash.zeroize();
-        format!("主密钥扩展失败: {e}")
-    })?;
-    drop(master_key);
-
-    // 3. Token exchange
+    // 3. Token exchange. The form borrows the secrets instead of cloning them, so no
+    // un-zeroized copies are left behind (reqwest's encoded body buffer is out of our control).
     let device_id = Uuid::new_v4().to_string();
-    let mut form: Vec<(&str, String)> = vec![
-        ("grant_type", "password".to_string()),
-        ("username", email.clone()),
-        ("password", password_hash.clone()),
-        ("scope", "api offline_access".to_string()),
-        ("client_id", "desktop".to_string()),
-        ("deviceType", device_type_code().to_string()),
-        ("deviceIdentifier", device_id.clone()),
-        ("deviceName", "VaultMerge".to_string()),
+    let device_type = device_type_code();
+    let provider_code = two_factor_provider.map(|p| p.to_string());
+    let two_factor_code = two_factor_token
+        .as_ref()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty());
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "password"),
+        ("username", &email),
+        ("password", password_hash.as_str()),
+        ("scope", "api offline_access"),
+        ("client_id", "desktop"),
+        ("deviceType", device_type),
+        ("deviceIdentifier", &device_id),
+        ("deviceName", "VaultMerge"),
     ];
-
-    if let (Some(provider), Some(mut token)) = (two_factor_provider, two_factor_token.take()) {
-        let trimmed_code = token.trim().to_string();
-        token.zeroize();
-        if !trimmed_code.is_empty() {
-            form.push(("twoFactorProvider", provider.to_string()));
-            form.push(("twoFactorToken", trimmed_code));
-            form.push(("twoFactorRemember", "0".to_string()));
-        }
+    if let (Some(provider), Some(code)) = (provider_code.as_deref(), two_factor_code) {
+        form.push(("twoFactorProvider", provider));
+        form.push(("twoFactorToken", code));
+        form.push(("twoFactorRemember", "0"));
     }
 
     let auth_email_header = URL_SAFE_NO_PAD.encode(email.as_bytes());
@@ -504,12 +514,12 @@ pub async fn authenticate(
         .header("Auth-Email", auth_email_header)
         .header("Bitwarden-Client-Name", "desktop")
         .header("Bitwarden-Client-Version", "2025.1.0")
-        .header("Device-Type", device_type_code())
+        .header("Device-Type", device_type)
         .form(&form)
         .send()
         .await;
-
-    password_hash.zeroize();
+    drop(form);
+    drop(password_hash);
 
     let token_resp = token_resp.map_err(|e| format!("登录请求发送失败: {e}"))?;
     let status = token_resp.status();
@@ -565,24 +575,28 @@ pub async fn authenticate(
 
     let user_id = extract_jwt_sub(access_token);
 
-    Ok(LoginAttemptOutcome::Authenticated(Box::new(BitwardenConnection {
-        server_url,
-        email,
-        user_id,
-        device_id,
-        access_token: SecretString::from(access_token),
-        refresh_token,
-        sym_key,
-        last_synced_at: None,
-        source_id: None,
-        server_folders_by_name: HashMap::new(),
-        baseline_ciphers: HashMap::new(),
-        pre_sync_folders: Vec::new(),
-        pre_sync_logins: Vec::new(),
-        pre_sync_non_logins: Vec::new(),
-        org_skipped_count: 0,
-        trashed_items: Vec::new(),
-    })))
+    Ok(LoginAttemptOutcome::Authenticated(Box::new(
+        BitwardenConnection {
+            server_url,
+            email,
+            user_id,
+            device_id,
+            access_token: SecretString::from(access_token),
+            refresh_token,
+            sym_key,
+            last_synced_at: None,
+            source_id: None,
+            server_folders_by_name: HashMap::new(),
+            baseline_ciphers: HashMap::new(),
+            pre_sync_folders: Vec::new(),
+            pre_sync_logins: Vec::new(),
+            pre_sync_non_logins: Vec::new(),
+            org_skipped_count: 0,
+            undecryptable_skipped_count: 0,
+            first_decrypt_error: None,
+            trashed_items: Vec::new(),
+        },
+    )))
 }
 
 fn extract_jwt_claim_str(jwt: &str, key: &str) -> Option<String> {
@@ -937,6 +951,23 @@ pub fn parse_sync_response_json(
                 None
             };
 
+            // Every field must decrypt, otherwise the whole cipher is skipped. Keeping it with the
+            // failed field blank would make that blank the server baseline, and the next edit or
+            // merge would PUT it over the real server data (e.g. a Passkey private key).
+            let field_error: Cell<Option<String>> = Cell::new(None);
+            let dec = |enc: Option<&str>| -> Option<String> {
+                decrypt_opt_field(enc, item_key, fallback_key).unwrap_or_else(|e| {
+                    let first = field_error.take().unwrap_or(e);
+                    field_error.set(Some(first));
+                    None
+                })
+            };
+            let take_field_error = |name: &str| {
+                field_error
+                    .take()
+                    .map(|e| format!("条目 {server_id}（{name}）有字段解密失败，已跳过以免回写时覆盖服务器数据: {e}"))
+            };
+
             let folder_id = get_json_ci(c_obj, "folderid")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
@@ -956,13 +987,7 @@ pub fn parse_sync_response_json(
                 }
             };
 
-            let notes = decrypt_opt_field(
-                get_json_ci(c_obj, "notes").and_then(Value::as_str),
-                item_key,
-                fallback_key,
-            )
-            .ok()
-            .flatten()
+            let notes = dec(get_json_ci(c_obj, "notes").and_then(Value::as_str))
             .filter(|s| !s.is_empty())
             .map(SecretString::from);
             let favorite = get_json_ci(c_obj, "favorite")
@@ -978,9 +1003,22 @@ pub fn parse_sync_response_json(
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
 
+            if let Some(msg) = take_field_error(&name) {
+                record_err(msg);
+                continue;
+            }
+
             if item_type != 1 {
                 // Decrypt non-login fields with this cipher's key for clean local JSON backup/export
-                let mut dec_raw = decrypt_non_login_json(c_obj, item_key, fallback_key);
+                let mut dec_raw = match decrypt_non_login_json(c_obj, item_key, fallback_key) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        record_err(format!(
+                            "条目 {server_id}（{name}）有字段解密失败，已跳过: {e}"
+                        ));
+                        continue;
+                    }
+                };
                 if let Some(o) = dec_raw.as_object_mut() {
                     o.remove("key");
                     o.insert("name".to_string(), Value::String(name.clone()));
@@ -1004,20 +1042,8 @@ pub fn parse_sync_response_json(
             if let Some(fields_arr) = get_json_ci(c_obj, "fields").and_then(Value::as_array) {
                 for f in fields_arr {
                     if let Some(f_obj) = f.as_object() {
-                        let fname = decrypt_opt_field(
-                            get_json_ci(f_obj, "name").and_then(Value::as_str),
-                            item_key,
-                            fallback_key,
-                        )
-                        .ok()
-                        .flatten();
-                        let fval = decrypt_opt_field(
-                            get_json_ci(f_obj, "value").and_then(Value::as_str),
-                            item_key,
-                            fallback_key,
-                        )
-                        .ok()
-                        .flatten()
+                        let fname = dec(get_json_ci(f_obj, "name").and_then(Value::as_str));
+                        let fval = dec(get_json_ci(f_obj, "value").and_then(Value::as_str))
                         .map(SecretString::from);
                         let ftype = get_json_ci(f_obj, "type")
                             .and_then(Value::as_u64)
@@ -1042,13 +1068,9 @@ pub fn parse_sync_response_json(
             {
                 for h in hist_arr {
                     if let Some(h_obj) = h.as_object() {
-                        if let (Some(date), Ok(Some(pwd))) = (
+                        if let (Some(date), Some(pwd)) = (
                             get_json_ci(h_obj, "lastuseddate").and_then(Value::as_str),
-                            decrypt_opt_field(
-                                get_json_ci(h_obj, "password").and_then(Value::as_str),
-                                item_key,
-                                fallback_key,
-                            ),
+                            dec(get_json_ci(h_obj, "password").and_then(Value::as_str)),
                         ) {
                             password_history.push(PasswordHistoryEntry {
                                 last_used_date: date.to_string(),
@@ -1061,31 +1083,19 @@ pub fn parse_sync_response_json(
 
             // Decrypt login block
             let login_obj = get_json_ci(c_obj, "login").and_then(Value::as_object);
-            let username = decrypt_opt_field(
-                login_obj.and_then(|l| get_json_ci(l, "username")).and_then(Value::as_str),
-                item_key,
-                fallback_key,
-            )
-            .ok()
-            .flatten()
+            let username = dec(login_obj
+                .and_then(|l| get_json_ci(l, "username"))
+                .and_then(Value::as_str))
             .unwrap_or_default();
             let password = SecretString::from(
-                decrypt_opt_field(
-                    login_obj.and_then(|l| get_json_ci(l, "password")).and_then(Value::as_str),
-                    item_key,
-                    fallback_key,
-                )
-                .ok()
-                .flatten()
+                dec(login_obj
+                    .and_then(|l| get_json_ci(l, "password"))
+                    .and_then(Value::as_str))
                 .unwrap_or_default(),
             );
-            let totp_plain = decrypt_opt_field(
-                login_obj.and_then(|l| get_json_ci(l, "totp")).and_then(Value::as_str),
-                item_key,
-                fallback_key,
-            )
-            .ok()
-            .flatten()
+            let totp_plain = dec(login_obj
+                .and_then(|l| get_json_ci(l, "totp"))
+                .and_then(Value::as_str))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
             let normalized_totp_secret = totp_plain
@@ -1101,11 +1111,9 @@ pub fn parse_sync_response_json(
             {
                 for u in uris_arr {
                     if let Some(u_obj) = u.as_object() {
-                        if let Ok(Some(dec_uri)) = decrypt_opt_field(
-                            get_json_ci(u_obj, "uri").and_then(Value::as_str),
-                            item_key,
-                            fallback_key,
-                        ) {
+                        if let Some(dec_uri) =
+                            dec(get_json_ci(u_obj, "uri").and_then(Value::as_str))
+                        {
                             let trimmed_uri = dec_uri.trim();
                             if !trimmed_uri.is_empty() {
                                 let has_checksum = get_json_ci(u_obj, "urichecksum")
@@ -1127,11 +1135,10 @@ pub fn parse_sync_response_json(
 
             if uris.is_empty() {
                 // Fallback for legacy single-URI login ciphers that only populate `login.uri`
-                if let Ok(Some(dec_uri)) = decrypt_opt_field(
-                    login_obj.and_then(|l| get_json_ci(l, "uri")).and_then(Value::as_str),
-                    item_key,
-                    fallback_key,
-                ) {
+                if let Some(dec_uri) = dec(login_obj
+                    .and_then(|l| get_json_ci(l, "uri"))
+                    .and_then(Value::as_str))
+                {
                     let trimmed_uri = dec_uri.trim();
                     if !trimmed_uri.is_empty() {
                         missing_uri_checksum = true;
@@ -1151,35 +1158,46 @@ pub fn parse_sync_response_json(
             {
                 for cred in fido_arr {
                     if let Some(cr_obj) = cred.as_object() {
-                        let cred_id = decrypt_opt_field(
-                            get_json_ci(cr_obj, "credentialid").and_then(Value::as_str),
-                            item_key,
-                            fallback_key,
-                        )
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
+                        let cred_id =
+                            dec(get_json_ci(cr_obj, "credentialid").and_then(Value::as_str))
+                                .unwrap_or_default();
                         if cred_id.is_empty() {
                             continue;
                         }
                         fido2_credentials.push(PasskeyCredential {
                             credential_id: cred_id,
-                            key_type: decrypt_opt_field(get_json_ci(cr_obj, "keytype").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            key_algorithm: decrypt_opt_field(get_json_ci(cr_obj, "keyalgorithm").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            key_curve: decrypt_opt_field(get_json_ci(cr_obj, "keycurve").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            key_value: decrypt_opt_field(get_json_ci(cr_obj, "keyvalue").and_then(Value::as_str), item_key, fallback_key).ok().flatten().map(SecretString::from),
-                            rp_id: decrypt_opt_field(get_json_ci(cr_obj, "rpid").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            user_handle: decrypt_opt_field(get_json_ci(cr_obj, "userhandle").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            user_name: decrypt_opt_field(get_json_ci(cr_obj, "username").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            counter: decrypt_opt_field(get_json_ci(cr_obj, "counter").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            rp_name: decrypt_opt_field(get_json_ci(cr_obj, "rpname").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            user_display_name: decrypt_opt_field(get_json_ci(cr_obj, "userdisplayname").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            discoverable: decrypt_opt_field(get_json_ci(cr_obj, "discoverable").and_then(Value::as_str), item_key, fallback_key).ok().flatten(),
-                            creation_date: get_json_ci(cr_obj, "creationdate").and_then(Value::as_str).map(ToString::to_string),
+                            key_type: dec(get_json_ci(cr_obj, "keytype").and_then(Value::as_str)),
+                            key_algorithm: dec(
+                                get_json_ci(cr_obj, "keyalgorithm").and_then(Value::as_str)
+                            ),
+                            key_curve: dec(get_json_ci(cr_obj, "keycurve").and_then(Value::as_str)),
+                            key_value: dec(get_json_ci(cr_obj, "keyvalue").and_then(Value::as_str))
+                                .map(SecretString::from),
+                            rp_id: dec(get_json_ci(cr_obj, "rpid").and_then(Value::as_str)),
+                            user_handle: dec(
+                                get_json_ci(cr_obj, "userhandle").and_then(Value::as_str)
+                            ),
+                            user_name: dec(get_json_ci(cr_obj, "username").and_then(Value::as_str)),
+                            counter: dec(get_json_ci(cr_obj, "counter").and_then(Value::as_str)),
+                            rp_name: dec(get_json_ci(cr_obj, "rpname").and_then(Value::as_str)),
+                            user_display_name: dec(
+                                get_json_ci(cr_obj, "userdisplayname").and_then(Value::as_str)
+                            ),
+                            discoverable: dec(
+                                get_json_ci(cr_obj, "discoverable").and_then(Value::as_str)
+                            ),
+                            creation_date: get_json_ci(cr_obj, "creationdate")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
                             extra: Map::new(),
                         });
                     }
                 }
+            }
+
+            if let Some(msg) = take_field_error(&name) {
+                record_err(msg);
+                continue;
             }
 
             let (site_key, site_display) = normalize_site(&uris, &name);
@@ -1234,11 +1252,8 @@ pub fn parse_sync_response_json(
                 server_id.clone(),
                 ServerCipherBaseline {
                     server_id,
-                    name,
-                    site_display,
-                    username,
                     revision_date: item.revision_date.clone(),
-                    fingerprint: CipherFingerprint::from_login(&item),
+                    login: item.clone(),
                     missing_uri_checksum,
                 },
             );
@@ -1268,6 +1283,8 @@ pub fn parse_sync_response_json(
     conn.pre_sync_logins = logins.clone();
     conn.pre_sync_non_logins = non_logins.clone();
     conn.org_skipped_count = org_skipped_count;
+    conn.undecryptable_skipped_count = decrypt_error_count;
+    conn.first_decrypt_error = first_decrypt_error;
     trashed_items.sort_by(|a, b| b.deleted_date.cmp(&a.deleted_date));
     conn.trashed_items = trashed_items;
 
@@ -1280,6 +1297,7 @@ pub fn parse_sync_response_json(
         imported_at: now,
         login_count: logins.len(),
         non_login_count: non_logins.len(),
+        cloud_account: Some(cloud_account_key(conn)),
     };
 
     Ok(ParsedVaultFile {
@@ -1301,71 +1319,55 @@ fn decrypt_opt_field(
     if val.is_empty() {
         return Ok(None);
     }
-    if val.starts_with("2.") || val.starts_with("0.") {
-        match decrypt_string(val, primary_key) {
-            Ok(plain) => Ok(Some(plain)),
-            Err(primary_err) => {
-                if let Some(fb) = fallback_key {
-                    if let Ok(plain) = decrypt_string(val, fb) {
-                        return Ok(Some(plain));
-                    }
-                }
-                Err(primary_err.to_string())
-            }
-        }
-    } else {
-        Ok(Some(val.to_string()))
+    if !is_enc_string(val) {
+        return Ok(Some(val.to_string()));
     }
+    match decrypt_string(val, primary_key) {
+        Ok(plain) => Ok(Some(plain)),
+        Err(primary_err) => match fallback_key.map(|fb| decrypt_string(val, fb)) {
+            Some(Ok(plain)) => Ok(Some(plain)),
+            _ => Err(primary_err.to_string()),
+        },
+    }
+}
+
+/// Any `<digits>.` prefix is a Bitwarden EncString type tag. Unknown types (e.g. newer COSE
+/// types) must reach `decrypt_string` and fail; passing them through as plaintext would make the
+/// ciphertext itself the "password" and a later writeback would store that garbage.
+fn is_enc_string(val: &str) -> bool {
+    val.split_once('.').is_some_and(|(tag, rest)| {
+        !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty()
+    })
 }
 
 fn decrypt_non_login_json(
     c_obj: &Map<String, Value>,
     primary_key: &SymmetricKey,
     fallback_key: Option<&SymmetricKey>,
-) -> Value {
+) -> Result<Value, String> {
+    let decrypt_value = |v: &Value| -> Result<Value, String> {
+        match v {
+            Value::String(s) if is_enc_string(s) => Ok(Value::String(
+                decrypt_opt_field(Some(s), primary_key, fallback_key)?.unwrap_or_default(),
+            )),
+            Value::Object(nested) => decrypt_non_login_json(nested, primary_key, fallback_key),
+            other => Ok(other.clone()),
+        }
+    };
     let mut out = Map::new();
     for (k, v) in c_obj {
         if k.eq_ignore_ascii_case("key") {
             continue;
         }
-        match v {
-            Value::String(s) if s.starts_with("2.") || s.starts_with("0.") => {
-                let dec = decrypt_opt_field(Some(s), primary_key, fallback_key)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| s.clone());
-                out.insert(k.clone(), Value::String(dec));
-            }
-            Value::Object(nested) => {
-                out.insert(
-                    k.clone(),
-                    decrypt_non_login_json(nested, primary_key, fallback_key),
-                );
-            }
+        let dec = match v {
             Value::Array(arr) => {
-                let mapped: Vec<Value> = arr
-                    .iter()
-                    .map(|elem| match elem {
-                        Value::Object(o) => decrypt_non_login_json(o, primary_key, fallback_key),
-                        Value::String(s) if s.starts_with("2.") || s.starts_with("0.") => {
-                            Value::String(
-                                decrypt_opt_field(Some(s), primary_key, fallback_key)
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or_else(|| s.clone()),
-                            )
-                        }
-                        other => other.clone(),
-                    })
-                    .collect();
-                out.insert(k.clone(), Value::Array(mapped));
+                Value::Array(arr.iter().map(decrypt_value).collect::<Result<_, _>>()?)
             }
-            other => {
-                out.insert(k.clone(), other.clone());
-            }
-        }
+            other => decrypt_value(other)?,
+        };
+        out.insert(k.clone(), dec);
     }
-    Value::Object(out)
+    Ok(Value::Object(out))
 }
 
 /// Computes an exact preview diff between the current deduplicated `VaultSession` and
@@ -1375,6 +1377,7 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
     let mut creates = Vec::new();
     let mut updates = Vec::new();
     let mut seen_server_ids: HashSet<String> = HashSet::new();
+    let mut refs_by_server_id: BTreeMap<&str, Vec<&VaultLoginItem>> = BTreeMap::new();
     let mut unchanged_count = 0usize;
 
     for login in &session.logins {
@@ -1397,12 +1400,15 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
         if let Some(orig_id) = &login.original_id {
             if let Some(baseline) = conn.baseline_ciphers.get(orig_id) {
                 seen_server_ids.insert(orig_id.clone());
-                let current_fp = CipherFingerprint::from_login(login);
-                if current_fp == baseline.fingerprint {
+                refs_by_server_id
+                    .entry(orig_id.as_str())
+                    .or_default()
+                    .push(login);
+                let changes = login_sync_changes(&baseline.login, login);
+                if changes.is_empty() {
                     unchanged_count += 1;
                 } else {
-                    let changes = baseline.fingerprint.describe_diff(&current_fp);
-                    let data_loss_warning = baseline.fingerprint.loss_warning(&current_fp);
+                    let data_loss_warning = login_loss_warning(&baseline.login, login);
                     updates.push(SyncDiffItemDto {
                         local_id: Some(login.id.clone()),
                         server_id: Some(orig_id.clone()),
@@ -1410,8 +1416,8 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
                         site_display: login.site_display.clone(),
                         username: login.username.clone(),
                         changes,
-                        before_summary: Some(baseline.fingerprint.summary_line()),
-                        after_summary: Some(current_fp.summary_line()),
+                        before_summary: Some(login_summary_line(&baseline.login)),
+                        after_summary: Some(login_summary_line(login)),
                         data_loss_warning,
                     });
                 }
@@ -1419,16 +1425,21 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
             }
         }
 
-        let current_fp = CipherFingerprint::from_login(login);
+        let from_this_account = login.source_id.as_str() == conn.source_id.as_deref().unwrap_or("");
+        let create_label = if from_this_account && login.original_id.is_some() {
+            "云端已不存在此条目（可能已在其他设备删除），回写将重新创建"
+        } else {
+            "新增条目（来自外部导入）"
+        };
         creates.push(SyncDiffItemDto {
             local_id: Some(login.id.clone()),
             server_id: None,
             name: login.name.clone(),
             site_display: login.site_display.clone(),
             username: login.username.clone(),
-            changes: vec!["新增条目（来自外部导入）".to_string()],
+            changes: vec![create_label.to_string()],
             before_summary: None,
-            after_summary: Some(current_fp.summary_line()),
+            after_summary: Some(login_summary_line(login)),
             data_loss_warning: None,
         });
     }
@@ -1438,10 +1449,11 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
         .values()
         .filter(|b| !seen_server_ids.contains(&b.server_id))
         .map(|b| {
-            let warn = if !b.fingerprint.passkey_ids.is_empty() {
+            let passkey_count = b.login.fido2_credentials.len();
+            let warn = if passkey_count > 0 {
                 Some(format!(
                     "此待移入回收站条目含 {} 个 Passkey，请确认主记录已保留该 Passkey",
-                    b.fingerprint.passkey_ids.len()
+                    passkey_count
                 ))
             } else {
                 None
@@ -1449,11 +1461,11 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
             SyncDiffItemDto {
                 local_id: None,
                 server_id: Some(b.server_id.clone()),
-                name: b.name.clone(),
-                site_display: b.site_display.clone(),
-                username: b.username.clone(),
+                name: b.login.name.clone(),
+                site_display: b.login.site_display.clone(),
+                username: b.login.username.clone(),
                 changes: vec!["将移入服务器回收站（可恢复）".to_string()],
-                before_summary: Some(b.fingerprint.summary_line()),
+                before_summary: Some(login_summary_line(&b.login)),
                 after_summary: None,
                 data_loss_warning: warn,
             }
@@ -1470,6 +1482,33 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
         || !updates.is_empty()
         || !trashes.is_empty();
 
+    let duplicate_server_refs: Vec<DuplicateServerRefDto> = refs_by_server_id
+        .into_iter()
+        .filter(|(_, items)| items.len() > 1)
+        .map(|(server_id, items)| DuplicateServerRefDto {
+            server_id: server_id.to_string(),
+            server_name: conn
+                .baseline_ciphers
+                .get(server_id)
+                .map(|b| b.login.name.clone())
+                .unwrap_or_default(),
+            local_items: items
+                .into_iter()
+                .map(|login| SyncDiffItemDto {
+                    local_id: Some(login.id.clone()),
+                    server_id: Some(server_id.to_string()),
+                    name: login.name.clone(),
+                    site_display: login.site_display.clone(),
+                    username: login.username.clone(),
+                    changes: vec!["与其他本地条目指向同一个云端条目".to_string()],
+                    before_summary: None,
+                    after_summary: Some(login_summary_line(login)),
+                    data_loss_warning: None,
+                })
+                .collect(),
+        })
+        .collect();
+
     SyncDiffPlanDto {
         server_url: conn.server_url.clone(),
         email: conn.email.clone(),
@@ -1480,6 +1519,7 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
         unchanged_count,
         org_skipped_count: conn.org_skipped_count,
         has_changes,
+        duplicate_server_refs,
     }
 }
 
@@ -1533,6 +1573,66 @@ pub async fn restore_trashed_ciphers(
     })
 }
 
+const PRESYNC_BACKUP_PREFIX: &str = "vaultmerge-presync-backup-";
+/// Each backup is a full plaintext vault, so old ones must not pile up on disk forever.
+pub const PRESYNC_BACKUP_KEEP: usize = 10;
+
+/// Exact match for names we generate: `vaultmerge-presync-backup-YYYYMMDD-HHMMSS.json`.
+/// Pruning relies on this to never touch user files that merely look similar.
+fn is_presync_backup_name(name: &str) -> bool {
+    let Some(ts) = name
+        .strip_prefix(PRESYNC_BACKUP_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    let b = ts.as_bytes();
+    b.len() == 15
+        && b[8] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 8 || c.is_ascii_digit())
+}
+
+/// Deletes the oldest pre-sync backups in `dir`, keeping `keep` in total. `protect` (the backup
+/// just written) is always kept and counts toward `keep`, even if a backward clock change made
+/// its name sort oldest. Only regular files with our exact name pattern are considered; symlinks
+/// and directories are skipped. Note: deletion does not securely wipe the data on disk.
+fn prune_presync_backups(dir: &Path, keep: usize, protect: &Path) -> Result<usize, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("读取备份目录失败: {e}"))?;
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取备份目录失败: {e}"))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        // `file_type` does not follow symlinks
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if is_file && is_presync_backup_name(&name) && path != protect {
+            candidates.push((name, path));
+        }
+    }
+    // Timestamp names sort chronologically; newest first
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut removed = 0usize;
+    let mut failures = Vec::new();
+    for (name, path) in candidates.into_iter().skip(keep.saturating_sub(1)) {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    }
+    if failures.is_empty() {
+        Ok(removed)
+    } else {
+        Err(format!(
+            "清理旧写前备份时有 {} 个文件删除失败（{}）",
+            failures.len(),
+            failures.join("；")
+        ))
+    }
+}
+
 /// Writes a mandatory 0600-permission pre-sync snapshot of the original pulled server vault
 /// to disk before any server mutation is attempted.
 pub fn write_presync_backup_snapshot(
@@ -1543,7 +1643,7 @@ pub fn write_presync_backup_snapshot(
         .map_err(|e| format!("创建写前备份目录失败: {e}"))?;
 
     let ts = Utc::now().format("%Y%m%d-%H%M%S");
-    let file_path = backup_dir.join(format!("vaultmerge-presync-backup-{ts}.json"));
+    let file_path = backup_dir.join(format!("{PRESYNC_BACKUP_PREFIX}{ts}.json"));
 
     let mut backup_session = VaultSession::new();
     backup_session.folders = conn.pre_sync_folders.clone();
@@ -1553,6 +1653,140 @@ pub fn write_presync_backup_snapshot(
     write_bitwarden_export_file(&backup_session, &file_path)?;
     backup_session.clear();
     Ok(file_path)
+}
+
+/// Number of local changes that a re-pull would silently discard: edits / merges on server items
+/// (`updates`), merged-away or deleted server items (`trashes`), and cloud-sourced items that no
+/// longer exist on the server (`creates` from this account's source, kept after a reconnect).
+/// New items imported from other files survive a re-pull, so they are not counted.
+pub fn pending_server_change_count(conn: &BitwardenConnection, session: &VaultSession) -> usize {
+    let plan = compute_sync_diff(conn, session);
+    let cloud_ids: HashSet<&str> = session
+        .logins
+        .iter()
+        .filter(|l| Some(l.source_id.as_str()) == conn.source_id.as_deref())
+        .map(|l| l.id.as_str())
+        .collect();
+    let cloud_creates = plan
+        .creates
+        .iter()
+        .filter(|c| {
+            c.local_id
+                .as_deref()
+                .is_some_and(|id| cloud_ids.contains(id))
+        })
+        .count();
+    plan.updates.len() + plan.trashes.len() + cloud_creates
+}
+
+/// Identifies the vault account behind a cloud source. The user id (JWT `sub`) is stable even if
+/// the email changes; email is the fallback when the token carries no `sub`.
+fn cloud_account_key(conn: &BitwardenConnection) -> String {
+    let account = conn.user_id.as_deref().unwrap_or(&conn.email);
+    format!("{}|{}", conn.server_url, account)
+}
+
+/// After a disconnect + re-login, the previous pull of the same account is still in the session
+/// next to the fresh pull, so every server cipher would have two local copies. Reconciles item by
+/// item against the fresh server state (`conn` baseline), never discarding local work:
+/// - unchanged on the server side and locally: the old copy is dropped (fresh copy is identical);
+/// - edited locally: the old copy is kept as the working copy and the fresh copy dropped, so the
+///   edit shows up in the diff preview as a normal update for review;
+/// - no longer on the server (e.g. deleted on another device): the old copy is kept and the
+///   preview labels it as a re-create, so the user decides.
+///
+/// Kept items move into the fresh source so the re-pull guard covers them from now on.
+/// Returns the number of old items kept (edited + no longer on server).
+pub fn reconcile_previous_cloud_source(
+    conn: &BitwardenConnection,
+    session: &mut VaultSession,
+) -> usize {
+    let Some(new_source_id) = conn.source_id.clone() else {
+        return 0;
+    };
+    let account = cloud_account_key(conn);
+    let old_source_ids: HashSet<String> = session
+        .sources
+        .iter()
+        .filter(|s| s.id != new_source_id && s.cloud_account.as_deref() == Some(account.as_str()))
+        .map(|s| s.id.clone())
+        .collect();
+    if old_source_ids.is_empty() {
+        return 0;
+    }
+
+    let mut drop_ids: HashSet<String> = HashSet::new();
+    let mut superseded_server_ids: HashSet<String> = HashSet::new();
+    let mut kept = 0usize;
+    for old in session
+        .logins
+        .iter()
+        .filter(|l| old_source_ids.contains(&l.source_id))
+    {
+        let baseline = old
+            .original_id
+            .as_ref()
+            .and_then(|sid| conn.baseline_ciphers.get(sid));
+        match baseline {
+            Some(b) if login_sync_changes(&b.login, old).is_empty() => {
+                drop_ids.insert(old.id.clone());
+            }
+            Some(b) => {
+                superseded_server_ids.insert(b.server_id.clone());
+                kept += 1;
+            }
+            None => kept += 1,
+        }
+    }
+
+    session.logins.retain(|l| {
+        let fresh_superseded = l.source_id == new_source_id
+            && l.original_id
+                .as_ref()
+                .is_some_and(|sid| superseded_server_ids.contains(sid));
+        !drop_ids.contains(&l.id) && !fresh_superseded
+    });
+    for item in session.logins.iter_mut() {
+        if old_source_ids.contains(&item.source_id) {
+            item.source_id = new_source_id.clone();
+            item.is_from_primary = true;
+        }
+    }
+    // Folders / non-logins of the old pull are re-delivered by the fresh pull
+    session
+        .folders
+        .retain(|f| !old_source_ids.contains(&f.source_id));
+    session
+        .non_logins
+        .retain(|n| !old_source_ids.contains(&n.source_id));
+    session.sources.retain(|s| !old_source_ids.contains(&s.id));
+    let login_count = session
+        .logins
+        .iter()
+        .filter(|l| l.source_id == new_source_id)
+        .count();
+    if let Some(src) = session.sources.iter_mut().find(|s| s.id == new_source_id) {
+        src.login_count = login_count;
+    }
+    // Undo checkpoints reference the pre-reconcile item set (like `remove_source`)
+    session.clear_undo_history();
+    kept
+}
+
+/// Circuit breaker against mass deletion: refuses a writeback that would move most of the
+/// pulled vault to the server Trash. Normal dedup trashes only the redundant copies; a plan that
+/// trashes more than half of a non-trivial vault almost always means the local session lost the
+/// server items (e.g. the cloud source was removed), not that the user meant to delete them.
+const MASS_TRASH_MIN_BASELINE: usize = 10;
+
+fn check_mass_trash(trash_count: usize, baseline_count: usize) -> Result<(), String> {
+    if baseline_count >= MASS_TRASH_MIN_BASELINE && trash_count * 2 > baseline_count {
+        return Err(format!(
+            "安全熔断：本次回写将把云端 {baseline_count} 条中的 {trash_count} 条移入回收站（超过一半），已拒绝执行。\
+             这通常意味着本地工作区丢失了云端条目（例如移除了云端数据源）。请重新拉取后再操作。"
+        ));
+    }
+    Ok(())
 }
 
 /// Executes the confirmed sync writeback plan without holding the session mutex across `.await`:
@@ -1574,6 +1808,13 @@ pub async fn execute_sync_writeback(
         let plan = compute_sync_diff(conn, &guard);
         if !plan.has_changes {
             return Err("当前没有需要回写到服务器的变更".to_string());
+        }
+        check_mass_trash(plan.trashes.len(), conn.baseline_ciphers.len())?;
+        if !plan.duplicate_server_refs.is_empty() {
+            return Err(format!(
+                "有 {} 个云端条目同时对应多条本地记录，回写会让它们互相覆盖。请先在「重复与冲突」页合并或删除多余副本。",
+                plan.duplicate_server_refs.len()
+            ));
         }
         let mut create_items: HashMap<String, VaultLoginItem> = HashMap::new();
         for d in &plan.creates {
@@ -1685,6 +1926,7 @@ pub async fn execute_sync_writeback(
         {
             Ok(resp) if resp.status().is_success() => {
                 let resp_val = resp.json::<Value>().await.ok();
+                let mut server_id_recorded = false;
                 if let Some(val) = resp_val.as_ref() {
                     if !item.uris.is_empty() && !response_has_login_uris(val) {
                         errors.push(format!(
@@ -1706,11 +1948,8 @@ pub async fn execute_sync_writeback(
                             new_id.to_string(),
                             ServerCipherBaseline {
                                 server_id: new_id.to_string(),
-                                name: item.name.clone(),
-                                site_display: item.site_display.clone(),
-                                username: item.username.clone(),
                                 revision_date: new_rev,
-                                fingerprint: CipherFingerprint::from_login(item),
+                                login: item.clone(),
                                 missing_uri_checksum: false,
                             },
                         );
@@ -1719,7 +1958,16 @@ pub async fn execute_sync_writeback(
                             new_id.to_string(),
                             folder_id,
                         ));
+                        server_id_recorded = true;
                     }
+                }
+                // Without the server ID the local item stays "new" and the next writeback would
+                // POST it again; surfacing it as an error also blocks the Trash step below.
+                if !server_id_recorded {
+                    errors.push(format!(
+                        "新增条目「{}」已写入服务器，但响应中缺少条目 ID；请先重新拉取再回写，避免重复创建",
+                        diff_item.name
+                    ));
                 }
                 created_count += 1;
             }
@@ -1796,11 +2044,8 @@ pub async fn execute_sync_writeback(
                     server_id.clone(),
                     ServerCipherBaseline {
                         server_id: server_id.clone(),
-                        name: item.name.clone(),
-                        site_display: item.site_display.clone(),
-                        username: item.username.clone(),
                         revision_date: new_rev,
-                        fingerprint: CipherFingerprint::from_login(item),
+                        login: item.clone(),
                         missing_uri_checksum: false,
                     },
                 );
@@ -1852,19 +2097,21 @@ pub async fn execute_sync_writeback(
         }
     }
 
-    // Stamp newly created server IDs back into VaultSession briefly under lock
-    if let Ok(mut guard) = session_mutex.lock() {
-        for (local_id, new_server_id, fid) in newly_assigned_ids {
-            if let Some(item) = guard.logins.iter_mut().find(|l| l.id == local_id) {
-                item.original_id = Some(new_server_id);
-                item.folder_id = fid;
-            }
-        }
-        for (local_id, fid) in updated_folder_ids {
-            if let Some(item) = guard.logins.iter_mut().find(|l| l.id == local_id) {
-                item.folder_id = fid;
-            }
-        }
+    // Commit the result locally whenever the server actually changed. A poisoned lock is
+    // recovered instead of skipped: the Vec data stays valid after a panic elsewhere, and losing
+    // the new server IDs would make the next writeback create the same ciphers again.
+    let server_changed = folders_created + created_count + updated_count + trashed_count > 0;
+    if server_changed {
+        session_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .commit_server_writeback(&newly_assigned_ids, &updated_folder_ids);
+    }
+
+    // Pruned last: a pruning failure is only a warning and must not reach the `errors` check
+    // that gates the Trash step above.
+    if let Err(e) = prune_presync_backups(backup_dir, PRESYNC_BACKUP_KEEP, &backup_path) {
+        errors.push(format!("警告：{e}"));
     }
 
     conn.last_synced_at = Some(Utc::now().to_rfc3339());
@@ -1879,34 +2126,27 @@ pub async fn execute_sync_writeback(
     })
 }
 
+/// Server ciphers needing a `uriChecksum` repair, taken from the server baseline only. Using the
+/// local workspace copy instead would push un-reviewed local edits / merges to the server with
+/// no diff preview, and two local copies of one cipher would overwrite each other.
+fn collect_checksum_repairs(conn: &BitwardenConnection) -> Vec<(String, VaultLoginItem)> {
+    let mut out: Vec<(String, VaultLoginItem)> = conn
+        .baseline_ciphers
+        .values()
+        .filter(|b| b.missing_uri_checksum && !b.login.uris.is_empty())
+        .map(|b| (b.server_id.clone(), b.login.clone()))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// Batch-repairs all pulled personal login ciphers on the server whose `login.uris` lack
 /// `uriChecksum` (so modern Bitwarden clients display every saved Website URI cleanly).
 pub async fn repair_missing_uri_checksums(
     conn: &mut BitwardenConnection,
-    session_mutex: &std::sync::Mutex<VaultSession>,
     backup_dir: &Path,
 ) -> Result<SyncWritebackResultDto, String> {
-    let items_to_repair: Vec<(String, VaultLoginItem)> = {
-        let guard = session_mutex
-            .lock()
-            .map_err(|_| "会话状态锁异常".to_string())?;
-        let mut out = Vec::new();
-        for login in &guard.logins {
-            if login.organization_id.is_some() || login.uris.is_empty() {
-                continue;
-            }
-            if let Some(sid) = &login.original_id {
-                if conn
-                    .baseline_ciphers
-                    .get(sid)
-                    .is_some_and(|b| b.missing_uri_checksum)
-                {
-                    out.push((sid.clone(), login.clone()));
-                }
-            }
-        }
-        out
-    };
+    let items_to_repair = collect_checksum_repairs(conn);
 
     if items_to_repair.is_empty() {
         return Err("当前云端没有缺少 uriChecksum 的登录条目".to_string());
@@ -1975,11 +2215,8 @@ pub async fn repair_missing_uri_checksums(
                     server_id.clone(),
                     ServerCipherBaseline {
                         server_id: server_id.clone(),
-                        name: item.name.clone(),
-                        site_display: item.site_display.clone(),
-                        username: item.username.clone(),
                         revision_date: new_rev,
-                        fingerprint: CipherFingerprint::from_login(item),
+                        login: item.clone(),
                         missing_uri_checksum: false,
                     },
                 );
@@ -1992,6 +2229,12 @@ pub async fn repair_missing_uri_checksums(
             }
             Err(e) => errors.push(format!("修复条目「{}」网络失败: {e}", item.name)),
         }
+    }
+
+    // Pruned last: a pruning failure is only a warning and must not reach the `errors` check
+    // that gates the Trash step above.
+    if let Err(e) = prune_presync_backups(backup_dir, PRESYNC_BACKUP_KEEP, &backup_path) {
+        errors.push(format!("警告：{e}"));
     }
 
     conn.last_synced_at = Some(Utc::now().to_rfc3339());
@@ -2211,7 +2454,7 @@ mod tests {
         let mk = derive_master_key(
             "test-master-password",
             "alice@example.com",
-            &KdfParams::Pbkdf2Sha256 { iterations: 1000 },
+            &KdfParams::Pbkdf2Sha256 { iterations: 5000 },
         )
         .unwrap();
         stretch_master_key(&mk).unwrap()
@@ -2256,11 +2499,8 @@ mod tests {
                 sid.clone(),
                 ServerCipherBaseline {
                     server_id: sid,
-                    name: l.name.clone(),
-                    site_display: l.site_display.clone(),
-                    username: l.username.clone(),
                     revision_date: Some("2026-01-01T00:00:00.000Z".to_string()),
-                    fingerprint: CipherFingerprint::from_login(l),
+                    login: l.clone(),
                     missing_uri_checksum: false,
                 },
             );
@@ -2285,6 +2525,8 @@ mod tests {
             pre_sync_logins: parsed.logins.clone(),
             pre_sync_non_logins: vec![],
             org_skipped_count: 0,
+            undecryptable_skipped_count: 0,
+            first_decrypt_error: None,
             trashed_items: vec![],
         };
 
@@ -2414,6 +2656,8 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
             pre_sync_logins: vec![],
             pre_sync_non_logins: vec![],
             org_skipped_count: 0,
+            undecryptable_skipped_count: 0,
+            first_decrypt_error: None,
             trashed_items: vec![],
         };
 
@@ -2564,5 +2808,413 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
         let fake_jwt = format!("{header}.{claims}.sig");
         assert_eq!(extract_jwt_sub(&fake_jwt).as_deref(), Some("u-42"));
         assert_eq!(extract_jwt_exp(&fake_jwt), Some(1_893_456_000));
+    }
+
+    #[test]
+    fn test_login_sync_changes_compares_only_server_fields() {
+        let bw_json = r#"{
+            "encrypted": false,
+            "items": [{
+                "id": "srv-1", "type": 1, "name": "GitHub",
+                "login": {
+                    "uris": [{ "uri": "https://github.com" }],
+                    "username": "alice", "password": "StrongPassword!123"
+                },
+                "passwordHistory": [{ "password": "Old1", "lastUsedDate": "2025-01-01T00:00:00Z" }]
+            }]
+        }"#;
+        let parsed = parse_bitwarden_json_str(bw_json, "s-srv", "server", true).unwrap();
+        let server = &parsed.logins[0];
+
+        // Local-only metadata differs, empty TOTP/notes equal missing ones -> unchanged
+        let mut local = server.clone();
+        local.id = "local-uuid".to_string();
+        local.source_id = "other-source".to_string();
+        local.site_key = "domain:other".to_string();
+        local.totp = Some(SecretString::from(""));
+        local.notes = Some(SecretString::from(""));
+        assert!(login_sync_changes(server, &local).is_empty());
+
+        local.password = SecretString::from("N3w!Pass");
+        local.totp = Some(SecretString::from("JBSWY3DPEHPK3PXP"));
+        assert_eq!(
+            login_sync_changes(server, &local),
+            vec!["更新密码".to_string(), "补充 TOTP 2FA".to_string()]
+        );
+
+        // Shrinking password history is a server-visible change and must not count as unchanged
+        let mut trimmed = server.clone();
+        trimmed.password_history.clear();
+        assert_eq!(
+            login_sync_changes(server, &trimmed),
+            vec!["移除 1 条历史密码".to_string()]
+        );
+
+        let mut emptied = server.clone();
+        emptied.password = SecretString::from("");
+        assert_eq!(
+            login_loss_warning(server, &emptied).as_deref(),
+            Some("密码变为空")
+        );
+    }
+
+    fn empty_test_conn(sym_key: SymmetricKey) -> BitwardenConnection {
+        BitwardenConnection {
+            server_url: "https://vault.example.com".to_string(),
+            email: "alice@example.com".to_string(),
+            user_id: None,
+            device_id: "dev-1".to_string(),
+            access_token: SecretString::from("token"),
+            refresh_token: None,
+            sym_key,
+            last_synced_at: None,
+            source_id: None,
+            server_folders_by_name: HashMap::new(),
+            baseline_ciphers: HashMap::new(),
+            pre_sync_folders: vec![],
+            pre_sync_logins: vec![],
+            pre_sync_non_logins: vec![],
+            org_skipped_count: 0,
+            undecryptable_skipped_count: 0,
+            first_decrypt_error: None,
+            trashed_items: vec![],
+        }
+    }
+
+    /// Replaces the MAC of a valid type-2 EncString with the MAC of another ciphertext.
+    fn tamper_mac(enc: &str, key: &SymmetricKey) -> String {
+        let other = encrypt_string("other", key).unwrap();
+        let (head, _) = enc.rsplit_once('|').unwrap();
+        let (_, other_mac) = other.rsplit_once('|').unwrap();
+        format!("{head}|{other_mac}")
+    }
+
+    #[test]
+    fn test_pull_skips_cipher_when_any_field_fails_to_decrypt() {
+        let key = make_test_sym_key();
+        let enc = |s: &str| encrypt_string(s, &key).unwrap();
+        let login = |id: &str, password: String, key_value: String| {
+            serde_json::json!({
+                "id": id, "type": 1, "name": enc(id),
+                "login": {
+                    "username": enc("alice"),
+                    "password": password,
+                    "uris": [{ "uri": enc("https://github.com"), "match": null }],
+                    "fido2Credentials": [{ "credentialId": enc("cred-1"), "keyValue": key_value }]
+                }
+            })
+        };
+        let sync_json = serde_json::json!({
+            "ciphers": [
+                login("good", enc("Pass!1"), enc("private-key")),
+                login("bad-mac", tamper_mac(&enc("Pass!2"), &key), enc("private-key")),
+                // Unknown EncString type must not be passed through as plaintext
+                login("unknown-type", enc("Pass!3"), "7.c29tZS1jb3NlLWJsb2I=".to_string()),
+                {
+                    "id": "bad-card", "type": 3, "name": enc("Visa"),
+                    "card": { "number": tamper_mac(&enc("4111111111111111"), &key) }
+                }
+            ]
+        });
+
+        let mut conn = empty_test_conn(key.clone());
+        let parsed =
+            parse_sync_response_json(&mut conn, sync_json.as_object().unwrap(), "s".into())
+                .unwrap();
+
+        assert_eq!(parsed.logins.len(), 1);
+        assert_eq!(parsed.logins[0].original_id.as_deref(), Some("good"));
+        assert!(parsed.non_logins.is_empty());
+        assert_eq!(conn.baseline_ciphers.len(), 1);
+        assert_eq!(conn.undecryptable_skipped_count, 3);
+        assert_eq!(conn.status_dto().undecryptable_skipped_count, 3);
+        assert!(conn.first_decrypt_error.is_some());
+    }
+
+    #[test]
+    fn test_parse_prelogin_kdf_rejects_malicious_parameters() {
+        let parse = |v: serde_json::Value| parse_prelogin_kdf(v.as_object().unwrap());
+        assert!(matches!(
+            parse(serde_json::json!({ "kdf": 0, "kdfIterations": 600000 })),
+            Ok(KdfParams::Pbkdf2Sha256 {
+                iterations: 600_000
+            })
+        ));
+        assert!(matches!(
+            parse(
+                serde_json::json!({ "kdf": 1, "kdfIterations": 3, "kdfMemory": 64, "kdfParallelism": 4 })
+            ),
+            Ok(KdfParams::Argon2id {
+                iterations: 3,
+                memory_mb: 64,
+                parallelism: 4
+            })
+        ));
+        // Downgrade to a trivially crackable hash
+        assert!(parse(serde_json::json!({ "kdf": 0, "kdfIterations": 1 })).is_err());
+        // 2^32 + 600000 used to wrap to 600000 through `as u32`
+        assert!(parse(serde_json::json!({ "kdf": 0, "kdfIterations": 4_295_567_296u64 })).is_err());
+        // Memory exhaustion
+        assert!(
+            parse(serde_json::json!({ "kdf": 1, "kdfIterations": 3, "kdfMemory": 1_000_000 }))
+                .is_err()
+        );
+        assert!(parse(serde_json::json!({ "kdf": 0, "kdfIterations": "600000" })).is_err());
+        assert!(parse(serde_json::json!({ "kdf": 9 })).is_err());
+    }
+
+    fn conn_with_server_items(count: usize) -> (BitwardenConnection, ParsedVaultFile) {
+        let items: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("srv-{i}"), "type": 1, "name": format!("Site {i}"),
+                    "login": { "uris": [{ "uri": format!("https://site{i}.example.com") }],
+                               "username": "alice", "password": format!("Pass!{i}") }
+                })
+            })
+            .collect();
+        let json = serde_json::json!({ "encrypted": false, "items": items }).to_string();
+        let parsed = parse_bitwarden_json_str(&json, "s-srv", "server", true).unwrap();
+        let mut conn = empty_test_conn(make_test_sym_key());
+        conn.source_id = Some("s-srv".to_string());
+        for l in &parsed.logins {
+            let sid = l.original_id.clone().unwrap();
+            conn.baseline_ciphers.insert(
+                sid.clone(),
+                ServerCipherBaseline {
+                    server_id: sid,
+                    revision_date: None,
+                    login: l.clone(),
+                    missing_uri_checksum: false,
+                },
+            );
+        }
+        (conn, parsed)
+    }
+
+    #[test]
+    fn test_pending_changes_and_mass_trash_circuit_breaker() {
+        let (conn, parsed) = conn_with_server_items(12);
+        let mut session = VaultSession::new();
+        session.add_parsed_file(parsed);
+        assert_eq!(pending_server_change_count(&conn, &session), 0);
+
+        // A new item from another file is not lost by a re-pull, so it is not "pending"
+        let csv =
+            "Title,URL,Username,Password,Notes,OTPAuth\nNew,https://new.example.org,bob,P!1,,\n";
+        session.add_parsed_file(
+            parse_csv_str(csv, SourceKind::AppleCsv, "s-ext", "a.csv", false).unwrap(),
+        );
+        assert_eq!(pending_server_change_count(&conn, &session), 0);
+
+        let first = session.logins[0].id.clone();
+        session.delete_item(&first).unwrap();
+        assert_eq!(pending_server_change_count(&conn, &session), 1);
+        let plan = compute_sync_diff(&conn, &session);
+        assert!(check_mass_trash(plan.trashes.len(), conn.baseline_ciphers.len()).is_ok());
+
+        // Removing the cloud source would trash the whole vault: must be blocked
+        session.remove_source("s-srv");
+        let plan = compute_sync_diff(&conn, &session);
+        assert_eq!(plan.trashes.len(), 12);
+        assert!(check_mass_trash(plan.trashes.len(), conn.baseline_ciphers.len()).is_err());
+        // Small vaults (< 10) are not subject to the ratio rule
+        assert!(check_mass_trash(3, 4).is_ok());
+    }
+
+    #[test]
+    fn test_prune_presync_backups_keeps_newest_and_ignores_unrelated_files() {
+        let dir = std::env::temp_dir().join(format!("vaultmerge_prune_{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let name = |day: u32| format!("{PRESYNC_BACKUP_PREFIX}202601{day:02}-120000.json");
+        for day in 1..=13 {
+            std::fs::write(dir.join(name(day)), "{}").unwrap();
+        }
+        // Lookalikes and unrelated entries must never be touched
+        let untouched = [
+            "vaultmerge-presync-backup-notes.json",
+            "vaultmerge-presync-backup-20260101-120000.json.bak",
+            "my-export.json",
+        ];
+        for f in untouched {
+            std::fs::write(dir.join(f), "keep").unwrap();
+        }
+        std::fs::create_dir(dir.join(format!("{PRESYNC_BACKUP_PREFIX}20250101-000000.json")))
+            .unwrap();
+        // A symlink with a matching (old) name must be skipped, and its target left intact
+        let outside = std::env::temp_dir().join(format!("vaultmerge_outside_{}", Uuid::new_v4()));
+        std::fs::write(&outside, "user data").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            &outside,
+            dir.join(format!("{PRESYNC_BACKUP_PREFIX}20240101-000000.json")),
+        )
+        .unwrap();
+
+        // Protected file is the OLDEST name (simulates a clock that went backwards)
+        let protect = dir.join(name(1));
+        let removed = prune_presync_backups(&dir, PRESYNC_BACKUP_KEEP, &protect).unwrap();
+        assert_eq!(removed, 3);
+
+        let mut remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| is_presync_backup_name(n))
+            .collect();
+        remaining.sort();
+        // The protected (just-written) file counts toward the 10: it + 9 newest others remain
+        assert!(remaining.contains(&name(1)));
+        assert!((2..=4).all(|d| !remaining.contains(&name(d))));
+        assert!((5..=13).all(|d| remaining.contains(&name(d))));
+        assert!(dir
+            .join(format!("{PRESYNC_BACKUP_PREFIX}20250101-000000.json"))
+            .is_dir());
+        for f in untouched {
+            assert!(dir.join(f).exists(), "{f} must not be deleted");
+        }
+        #[cfg(unix)]
+        assert!(dir
+            .join(format!("{PRESYNC_BACKUP_PREFIX}20240101-000000.json"))
+            .symlink_metadata()
+            .is_ok());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "user data");
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn bw_items_json(items: &[(&str, &str)]) -> String {
+        let items: Vec<serde_json::Value> = items
+            .iter()
+            .map(|(id, pw)| {
+                serde_json::json!({
+                    "id": id, "type": 1, "name": format!("Item {id}"),
+                    "login": { "uris": [{ "uri": format!("https://{id}.example.com") }],
+                               "username": "alice", "password": pw }
+                })
+            })
+            .collect();
+        serde_json::json!({ "encrypted": false, "items": items }).to_string()
+    }
+
+    fn set_baseline(conn: &mut BitwardenConnection, parsed: &ParsedVaultFile) {
+        conn.baseline_ciphers.clear();
+        for l in &parsed.logins {
+            let sid = l.original_id.clone().unwrap();
+            conn.baseline_ciphers.insert(
+                sid.clone(),
+                ServerCipherBaseline {
+                    server_id: sid,
+                    revision_date: None,
+                    login: l.clone(),
+                    missing_uri_checksum: false,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn test_checksum_repair_uses_server_baseline_not_local_edits() {
+        let (mut conn, parsed) = conn_with_server_items(2);
+        conn.baseline_ciphers
+            .get_mut("srv-0")
+            .unwrap()
+            .missing_uri_checksum = true;
+        let mut session = VaultSession::new();
+        session.add_parsed_file(parsed);
+        // Un-reviewed local edit must not be pushed by the repair
+        session.logins[0].password = SecretString::from("LocalEdit!999");
+
+        let repairs = collect_checksum_repairs(&conn);
+        assert_eq!(repairs.len(), 1);
+        assert_eq!(repairs[0].0, "srv-0");
+        assert_eq!(repairs[0].1.password.as_str(), "Pass!0");
+    }
+
+    #[test]
+    fn test_duplicate_server_refs_block_writeback_plan() {
+        let (conn, parsed) = conn_with_server_items(3);
+        let mut session = VaultSession::new();
+        session.add_parsed_file(parsed);
+        // Same account's JSON export imported as a file: same server ids as the cloud items
+        let export = bw_items_json(&[("srv-1", "Pass!1")]);
+        session.add_parsed_file(
+            parse_bitwarden_json_str(&export, "s-file", "export.json", false).unwrap(),
+        );
+
+        let plan = compute_sync_diff(&conn, &session);
+        assert_eq!(plan.duplicate_server_refs.len(), 1);
+        assert_eq!(plan.duplicate_server_refs[0].server_id, "srv-1");
+        assert_eq!(plan.duplicate_server_refs[0].local_items.len(), 2);
+    }
+
+    #[test]
+    fn test_reconnect_reconciles_previous_pull_without_losing_local_work() {
+        let account_conn = |source: &str| {
+            let mut c = empty_test_conn(make_test_sym_key());
+            c.user_id = Some("user-1".to_string());
+            c.source_id = Some(source.to_string());
+            c
+        };
+        let parse_cloud = |json: &str, source: &str, conn: &BitwardenConnection| {
+            let mut p = parse_bitwarden_json_str(json, source, "cloud", true).unwrap();
+            p.source.cloud_account = Some(cloud_account_key(conn));
+            p
+        };
+
+        // First connection pulled A, B, C; B was then edited locally; the user disconnected.
+        let old_conn = account_conn("s-old");
+        let mut session = VaultSession::new();
+        session.add_parsed_file(parse_cloud(
+            &bw_items_json(&[("A", "PassA!1"), ("B", "PassB!1"), ("C", "PassC!1")]),
+            "s-old",
+            &old_conn,
+        ));
+        let b_local = session
+            .logins
+            .iter()
+            .find(|l| l.original_id.as_deref() == Some("B"))
+            .unwrap()
+            .id
+            .clone();
+        session
+            .logins
+            .iter_mut()
+            .find(|l| l.id == b_local)
+            .unwrap()
+            .password = SecretString::from("Edited!B");
+
+        // Re-login: server now has A, B (unchanged server-side), D (new); C was deleted elsewhere.
+        let mut new_conn = account_conn("s-new");
+        let fresh = parse_cloud(
+            &bw_items_json(&[("A", "PassA!1"), ("B", "PassB!1"), ("D", "PassD!1")]),
+            "s-new",
+            &new_conn,
+        );
+        set_baseline(&mut new_conn, &fresh);
+        session.add_parsed_file(fresh);
+
+        let kept = reconcile_previous_cloud_source(&new_conn, &mut session);
+        assert_eq!(kept, 2); // edited B + C (gone from server)
+
+        let ids: Vec<(&str, &str)> = session
+            .logins
+            .iter()
+            .map(|l| (l.original_id.as_deref().unwrap(), l.password.as_str()))
+            .collect();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.contains(&("A", "PassA!1")));
+        assert!(ids.contains(&("B", "Edited!B"))); // local edit kept, fresh copy dropped
+        assert!(ids.contains(&("C", "PassC!1")));
+        assert!(ids.contains(&("D", "PassD!1")));
+        assert!(session.logins.iter().all(|l| l.source_id == "s-new"));
+        assert_eq!(session.sources.len(), 1);
+
+        let plan = compute_sync_diff(&new_conn, &session);
+        assert!(plan.duplicate_server_refs.is_empty());
+        assert_eq!(plan.updates.len(), 1);
+        assert_eq!(plan.creates.len(), 1);
+        assert!(plan.creates[0].changes[0].starts_with("云端已不存在"));
+        // Both kept items are protected by the re-pull guard
+        assert_eq!(pending_server_change_count(&new_conn, &session), 2);
     }
 }

@@ -1,6 +1,6 @@
 use crate::models::{
     CustomField, FolderRecord, ImportSource, LoginUri, NonLoginItem, PasskeyCredential,
-    PasswordHistoryEntry, SecretString, SourceKind, VaultLoginItem,
+    PasswordHistoryEntry, SecretString, SourceKind, VaultLoginItem, ZeroizeJsonOnDrop,
 };
 use crate::normalize::{normalize_site, normalize_totp_secret, normalize_username};
 use chrono::{DateTime, Utc};
@@ -11,7 +11,7 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use thiserror::Error;
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 use zip::ZipArchive;
 
 #[derive(Debug, Error)]
@@ -55,21 +55,20 @@ pub fn parse_vault_file(
 
     let source_id = Uuid::new_v4().to_string();
 
+    // `Zeroizing` wipes the plaintext file contents on every exit path, including `?` errors.
     if explicit_kind == Some(SourceKind::OnePassword1Pux) || ext == "1pux" {
-        let mut bytes = Vec::new();
+        let mut bytes = Zeroizing::new(Vec::new());
         File::open(path)?.read_to_end(&mut bytes)?;
-        let res = parse_onepassword_1pux_bytes(&bytes, &source_id, &file_name, is_primary);
-        bytes.zeroize();
-        return res;
+        return parse_onepassword_1pux_bytes(&bytes, &source_id, &file_name, is_primary);
     }
 
-    let mut content = std::fs::read_to_string(path)?;
+    let content = Zeroizing::new(std::fs::read_to_string(path)?);
     let kind = match explicit_kind {
         Some(k) => k,
         None => detect_text_source_kind(&ext, &content)?,
     };
 
-    let result = match kind {
+    match kind {
         SourceKind::BitwardenJson => {
             parse_bitwarden_json_str(&content, &source_id, &file_name, is_primary)
         }
@@ -80,10 +79,7 @@ pub fn parse_vault_file(
         SourceKind::OnePassword1Pux => Err(ParseError::Format(
             "1Password .1pux 文件必须是 ZIP 格式的 .1pux 压缩包".to_string(),
         )),
-    };
-
-    content.zeroize();
-    result
+    }
 }
 
 fn detect_text_source_kind(ext: &str, content: &str) -> Result<SourceKind, ParseError> {
@@ -135,10 +131,11 @@ pub fn parse_bitwarden_json_str(
     is_primary: bool,
 ) -> Result<ParsedVaultFile, ParseError> {
     let trimmed = content.trim_start_matches('\u{feff}');
-    let root: Value = serde_json::from_str(trimmed)?;
-    let obj = root.as_object().ok_or_else(|| {
-        ParseError::Format("Bitwarden JSON 根节点必须为 JSON 对象".to_string())
-    })?;
+    let root = ZeroizeJsonOnDrop(serde_json::from_str(trimmed)?);
+    let obj = root
+        .0
+        .as_object()
+        .ok_or_else(|| ParseError::Format("Bitwarden JSON 根节点必须为 JSON 对象".to_string()))?;
 
     if obj.get("encrypted").and_then(Value::as_bool) == Some(true) {
         return Err(ParseError::Format(
@@ -477,6 +474,7 @@ pub fn parse_bitwarden_json_str(
         imported_at: Utc::now().to_rfc3339(),
         login_count: logins.len(),
         non_login_count: non_logins.len(),
+        cloud_account: None,
     };
 
     Ok(ParsedVaultFile {
@@ -688,6 +686,7 @@ pub fn parse_csv_str(
         imported_at: Utc::now().to_rfc3339(),
         login_count: logins.len(),
         non_login_count: non_logins.len(),
+        cloud_account: None,
     };
 
     Ok(ParsedVaultFile {
@@ -707,7 +706,7 @@ pub fn parse_onepassword_1pux_bytes(
     let cursor = Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor)?;
 
-    let mut data_str = String::new();
+    let mut data_str = Zeroizing::new(String::new());
     {
         let mut entry = archive.by_name("export.data").map_err(|_| {
             ParseError::Format(".1pux 文件中缺少 export.data".to_string())
@@ -715,8 +714,9 @@ pub fn parse_onepassword_1pux_bytes(
         entry.read_to_string(&mut data_str)?;
     }
 
-    let root: Value = serde_json::from_str(&data_str)?;
-    data_str.zeroize();
+    let root_guard = ZeroizeJsonOnDrop(serde_json::from_str(&data_str)?);
+    drop(data_str);
+    let root = &root_guard.0;
 
     let mut logins = Vec::new();
     let mut non_logins = Vec::new();
@@ -1017,6 +1017,7 @@ pub fn parse_onepassword_1pux_bytes(
         imported_at: Utc::now().to_rfc3339(),
         login_count: logins.len(),
         non_login_count: non_logins.len(),
+        cloud_account: None,
     };
 
     Ok(ParsedVaultFile {

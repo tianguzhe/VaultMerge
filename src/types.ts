@@ -49,6 +49,7 @@ export interface MaskedItemDto {
   favorite: boolean;
   revisionDate: string | null;
   strengthScore: number | null;
+  isOrganizationItem: boolean;
 }
 
 export interface RevealedSecretDto {
@@ -213,6 +214,8 @@ export interface SyncConnectionStatusDto {
   lastSyncedAt: string | null;
   pulledLoginCount: number;
   orgSkippedCount: number;
+  undecryptableSkippedCount: number;
+  firstDecryptError: string | null;
   trashedItems: TrashedCipherDto[];
   missingUriChecksumCount: number;
 }
@@ -237,6 +240,8 @@ export interface LoginResponseDto {
 export interface SyncPullResponseDto {
   connection: SyncConnectionStatusDto;
   snapshot: VaultSnapshotDto;
+  /** Items from this account's earlier pull kept after re-login (shown in the diff preview). */
+  reconnectKeptCount: number;
 }
 
 export interface SyncDiffItemDto {
@@ -261,6 +266,14 @@ export interface SyncDiffPlanDto {
   unchangedCount: number;
   orgSkippedCount: number;
   hasChanges: boolean;
+  /** Server ciphers referenced by several local items; writeback is refused while non-empty. */
+  duplicateServerRefs: DuplicateServerRefDto[];
+}
+
+export interface DuplicateServerRefDto {
+  serverId: string;
+  serverName: string;
+  localItems: SyncDiffItemDto[];
 }
 
 export interface SyncWritebackResultDto {

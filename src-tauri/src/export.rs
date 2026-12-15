@@ -256,7 +256,7 @@ fn insert_opt_str(map: &mut Map<String, Value>, key: &str, val: Option<&str>) {
     }
 }
 
-/// Writes the exported Bitwarden JSON directly to disk with `0600` permissions on Unix.
+/// Writes the exported Bitwarden JSON to disk atomically with `0600` permissions on Unix.
 pub fn write_bitwarden_export_file(
     session: &VaultSession,
     output_path: &Path,
@@ -266,34 +266,8 @@ pub fn write_bitwarden_export_file(
         serde_json::to_string_pretty(&doc).map_err(|e| format!("序列化 Bitwarden JSON 失败: {e}"))?;
     crate::models::zeroize_json_value(&mut doc);
 
-    let mut open_opts = OpenOptions::new();
-    open_opts.write(true).create(true).truncate(true);
-
-    #[cfg(unix)]
-    let permissions_restricted = {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.mode(0o600);
-        true
-    };
-    #[cfg(not(unix))]
-    let permissions_restricted = false;
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = open_opts.open(output_path)?;
-        file.write_all(json_string.as_bytes())?;
-        file.sync_all()?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(output_path, perms)?;
-        }
-        Ok(())
-    })();
-
+    let write_res = write_file_atomically(output_path, json_string.as_bytes());
     json_string.zeroize();
-
     write_res.map_err(|e| format!("写入导出文件失败: {e}"))?;
 
     Ok(ExportSummaryDto {
@@ -301,8 +275,46 @@ pub fn write_bitwarden_export_file(
         exported_logins: session.logins.len(),
         exported_non_logins: session.non_logins.len(),
         exported_folders: folder_count,
-        permissions_restricted,
+        permissions_restricted: cfg!(unix),
     })
+}
+
+/// Writes `data` to a fresh temp file in the target directory, fsyncs it, then renames it over
+/// `path`. A crash or full disk mid-write therefore never leaves a truncated export (or a
+/// half-overwritten earlier export) at `path`. The temp file is created with `0600` on Unix
+/// (`create_new` also refuses to follow a pre-planted symlink) and is removed on any failure.
+fn write_file_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp_path = dir.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let result = (|| {
+        let mut file = open_opts.open(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        // Persist the rename itself; directories cannot be opened for fsync on Windows.
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -376,5 +388,63 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    fn temp_dir_for_test() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vaultmerge_atomic_{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn test_export_replaces_existing_file_atomically_without_leftovers() {
+        let dir = temp_dir_for_test();
+        let target = dir.join("export.json");
+        std::fs::write(&target, "previous export").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        write_bitwarden_export_file(&VaultSession::new(), &target).unwrap();
+
+        let content = std::fs::read_to_string(&target).unwrap();
+        assert!(content.contains("\"encrypted\": false"));
+        assert_eq!(dir_entries(&dir), vec!["export.json".to_string()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_export_failure_keeps_original_and_cleans_temp_file() {
+        let dir = temp_dir_for_test();
+        // A non-empty directory at the target path makes the final rename fail
+        let target = dir.join("export.json");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "original").unwrap();
+
+        assert!(write_bitwarden_export_file(&VaultSession::new(), &target).is_err());
+
+        assert_eq!(dir_entries(&dir), vec!["export.json".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(target.join("keep.txt")).unwrap(),
+            "original"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
