@@ -1,4 +1,5 @@
 pub mod bitwarden;
+pub mod breach;
 pub mod crypto;
 pub mod dedup;
 pub mod export;
@@ -218,6 +219,26 @@ fn delete_items(
 }
 
 #[tauri::command]
+fn upgrade_item_to_https(
+    item_id: String,
+    state: State<'_, AppState>,
+) -> Result<VaultSnapshotDto, String> {
+    let mut guard = state.lock_session()?;
+    guard.upgrade_item_uris_to_https(&item_id)?;
+    Ok(guard.build_snapshot())
+}
+
+#[tauri::command]
+fn upgrade_all_items_to_https(state: State<'_, AppState>) -> Result<MergeActionResultDto, String> {
+    let mut guard = state.lock_session()?;
+    let (upgraded_items, _upgraded_uris) = guard.upgrade_all_items_uris_to_https();
+    Ok(MergeActionResultDto {
+        merged_count: upgraded_items,
+        snapshot: guard.build_snapshot(),
+    })
+}
+
+#[tauri::command]
 fn reveal_item_secret(
     item_id: String,
     state: State<'_, AppState>,
@@ -319,6 +340,21 @@ fn export_bitwarden_json(
 ) -> Result<ExportSummaryDto, String> {
     let guard = state.lock_session()?;
     export::write_bitwarden_export_file(&guard, &PathBuf::from(output_path))
+}
+
+#[tauri::command]
+async fn scan_password_breaches(state: State<'_, AppState>) -> Result<VaultSnapshotDto, String> {
+    let (epoch, candidates) = {
+        let guard = state.lock_session()?;
+        guard.collect_hibp_candidates()
+    };
+    let checked_tokens: std::collections::HashSet<String> =
+        candidates.iter().map(|(tok, _)| tok.clone()).collect();
+    let results = breach::check_passwords_hibp(candidates).await?;
+
+    let mut guard = state.lock_session()?;
+    guard.apply_breach_results(epoch, results, checked_tokens);
+    Ok(guard.build_snapshot())
 }
 
 // ============================================================================
@@ -503,9 +539,12 @@ pub fn run() {
             update_item,
             delete_item,
             delete_items,
+            upgrade_item_to_https,
+            upgrade_all_items_to_https,
             reveal_item_secret,
             copy_item_secret,
             export_bitwarden_json,
+            scan_password_breaches,
             sync_get_status,
             sync_login,
             sync_pull,

@@ -323,11 +323,40 @@ pub struct WeakPasswordDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BreachedPasswordDto {
+    pub item: MaskedItemDto,
+    pub breach_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsecuredSiteDto {
+    pub item: MaskedItemDto,
+    pub http_uris: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Missing2faItemDto {
+    pub item: MaskedItemDto,
+    pub supports_2fa: bool,
+    pub supports_passkey: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SecurityAuditDto {
+    pub security_score: u8,
     pub reuse_groups: Vec<ReuseGroupDto>,
     pub reused_item_count: usize,
     pub weak_items: Vec<WeakPasswordDto>,
     pub no_2fa_high_risk_count: usize,
+    pub breached_items: Vec<BreachedPasswordDto>,
+    pub breach_checked_at: Option<String>,
+    pub checked_unique_passwords: usize,
+    pub unchecked_password_count: usize,
+    pub unsecured_items: Vec<UnsecuredSiteDto>,
+    pub missing_2fa_items: Vec<Missing2faItemDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -137,6 +137,20 @@ export async function exportBitwardenJson(
   return invoke<ExportSummaryDto>("export_bitwarden_json", { outputPath });
 }
 
+export async function scanPasswordBreaches(): Promise<VaultSnapshotDto> {
+  return invoke<VaultSnapshotDto>("scan_password_breaches");
+}
+
+export async function upgradeItemToHttps(
+  itemId: string
+): Promise<VaultSnapshotDto> {
+  return invoke<VaultSnapshotDto>("upgrade_item_to_https", { itemId });
+}
+
+export async function upgradeAllItemsToHttps(): Promise<MergeActionResultDto> {
+  return invoke<MergeActionResultDto>("upgrade_all_items_to_https");
+}
+
 export async function pickBackupDirectory(): Promise<string | null> {
   const dir = await open({
     directory: true,

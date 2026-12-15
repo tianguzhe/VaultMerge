@@ -25,9 +25,12 @@ import {
   removeSource,
   resolveConflictKeepAll,
   resolveConflictWithSelection,
+  scanPasswordBreaches,
   syncGetStatus,
   undoLastAction,
   updateItem,
+  upgradeAllItemsToHttps,
+  upgradeItemToHttps,
 } from "./api";
 import type {
   ActiveTab,
@@ -56,10 +59,17 @@ const EMPTY_SNAPSHOT: VaultSnapshotDto = {
   conflictGroups: [],
   siteClusters: [],
   audit: {
+    securityScore: 100,
     reuseGroups: [],
     reusedItemCount: 0,
     weakItems: [],
     no2faHighRiskCount: 0,
+    breachedItems: [],
+    breachCheckedAt: null,
+    checkedUniquePasswords: 0,
+    uncheckedPasswordCount: 0,
+    unsecuredItems: [],
+    missing2faItems: [],
   },
   canUndo: false,
   undoDepth: 0,
@@ -90,6 +100,7 @@ export function App() {
   const [editingItem, setEditingItem] = useState<MaskedItemDto | null>(null);
   const [manualMergeIds, setManualMergeIds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [scanningBreaches, setScanningBreaches] = useState(false);
 
   // Derive live manualMergeGroup from current snapshot so Edit/Delete never show stale items
   const manualMergeGroup = useMemo<ConflictGroupDto | null>(() => {
@@ -353,6 +364,74 @@ export function App() {
     }
   }, [applySnapshot, notify]);
 
+  const handleScanBreaches = useCallback(async () => {
+    setBusy(true);
+    setScanningBreaches(true);
+    try {
+      const next = await scanPasswordBreaches();
+      applySnapshot(next);
+      if (!next.audit.breachCheckedAt) {
+        return;
+      }
+      const count = next.audit.breachedItems.length;
+      if (count > 0) {
+        notify(
+          `检测完成（共匿名校验 ${next.audit.checkedUniquePasswords} 个唯一密码）：发现 ${count} 条已泄露密码，建议尽快修改`,
+          "error"
+        );
+      } else {
+        notify(
+          `检测完成（共匿名校验 ${next.audit.checkedUniquePasswords} 个唯一密码）：未发现已泄露密码`,
+          "success"
+        );
+      }
+    } catch (e) {
+      notify(`泄露密码检测失败: ${String(e)}`, "error");
+    } finally {
+      setScanningBreaches(false);
+      setBusy(false);
+    }
+  }, [applySnapshot, notify]);
+
+  const handleUpgradeToHttps = useCallback(
+    async (item: MaskedItemDto) => {
+      setBusy(true);
+      try {
+        const next = await upgradeItemToHttps(item.id);
+        applySnapshot(next);
+        notify(
+          `已将「${item.name}」的公网 HTTP 网址升级为 HTTPS（可随时撤销）`,
+          "success"
+        );
+      } catch (e) {
+        notify(String(e), "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applySnapshot, notify]
+  );
+
+  const handleUpgradeAllToHttps = useCallback(async () => {
+    setBusy(true);
+    try {
+      const res = await upgradeAllItemsToHttps();
+      applySnapshot(res.snapshot);
+      if (res.mergedCount > 0) {
+        notify(
+          `已将 ${res.mergedCount} 条记录的公网 HTTP 网址全部升级为 HTTPS（支持一键撤销）`,
+          "success"
+        );
+      } else {
+        notify("没有需要升级的公网 HTTP 网址", "info");
+      }
+    } catch (e) {
+      notify(String(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  }, [applySnapshot, notify]);
+
   const handleExport = useCallback(async () => {
     const targetPath = await pickExportPath();
     if (!targetPath) return;
@@ -376,7 +455,10 @@ export function App() {
   const totalPendingIssues =
     snapshot.conflictGroups.length + snapshot.exactDuplicateGroups.length;
   const totalAuditFindings =
-    snapshot.audit.reuseGroups.length + snapshot.audit.weakItems.length;
+    snapshot.audit.reuseGroups.length +
+    snapshot.audit.weakItems.length +
+    snapshot.audit.breachedItems.length +
+    snapshot.audit.unsecuredItems.length;
 
   const pageTitle: Record<ActiveTab, string> = {
     overview: "工作台概览",
@@ -384,7 +466,7 @@ export function App() {
     sync: "云端直连同步",
     conflicts: "重复与冲突合并",
     clusters: "同站多账号聚合",
-    audit: "密码安全审计",
+    audit: "Watchtower 安全瞭望台",
   };
 
   return (
@@ -483,7 +565,7 @@ export function App() {
           >
             <span className="nav-item-left">
               <ShieldAlert size={16} />
-              安全审计
+              Watchtower
             </span>
             {totalAuditFindings > 0 && (
               <span className="nav-badge danger">{totalAuditFindings}</span>
@@ -614,6 +696,11 @@ export function App() {
           {tab === "audit" && (
             <SecurityAuditView
               audit={snapshot.audit}
+              totalLoginItems={snapshot.totalLoginItems}
+              scanningBreaches={scanningBreaches}
+              onScanBreaches={handleScanBreaches}
+              onUpgradeToHttps={handleUpgradeToHttps}
+              onUpgradeAllToHttps={handleUpgradeAllToHttps}
               onEditItem={setEditingItem}
               onDeleteItem={handleDeleteItem}
               onNotify={notify}

@@ -458,6 +458,124 @@ body,
   gap: 14px;
 }
 
+.audit-http-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 128px 72px;
+  align-items: center;
+  gap: 14px;
+}
+
+/* Watchtower Dashboard */
+.watchtower-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.watchtower-score-box {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+  flex: 1;
+}
+
+.watchtower-score-ring {
+  width: 68px;
+  height: 68px;
+  border-radius: 16px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid var(--border-strong);
+  background: var(--bg-canvas);
+}
+
+.watchtower-score-ring.excellent {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.1);
+  color: #6ee7b7;
+}
+
+.watchtower-score-ring.good {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.1);
+  color: #7dd3fc;
+}
+
+.watchtower-score-ring.warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.1);
+  color: #fcd34d;
+}
+
+.watchtower-score-ring.danger {
+  border-color: rgba(244, 63, 94, 0.55);
+  background: rgba(244, 63, 94, 0.12);
+  color: #fda4af;
+}
+
+.watchtower-tiles {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.watchtower-tile {
+  text-align: left;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--text-primary);
+  transition: all 0.15s ease;
+  min-width: 0;
+}
+
+.watchtower-tile:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+}
+
+.watchtower-tile.active {
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.1);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.18);
+}
+
+.watchtower-tile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.watchtower-tile-count {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+.watchtower-tile-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Tags / Pills — never wrap mid-badge */
 .pill {
   display: inline-flex;
@@ -757,6 +875,13 @@ textarea.input {
   .audit-weak-row {
     grid-template-columns: minmax(0, 1fr) 236px 68px;
     gap: 10px;
+  }
+  .audit-http-row {
+    grid-template-columns: minmax(0, 1fr) 120px 68px;
+    gap: 10px;
+  }
+  .watchtower-tiles {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   }
   .diff-layout {
     grid-template-columns: 230px minmax(0, 1fr);

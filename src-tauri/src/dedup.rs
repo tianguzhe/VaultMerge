@@ -1,8 +1,10 @@
+use crate::breach;
 use crate::models::{
-    ConflictGroupDto, ConflictKind, ConflictMergeSelectionDto, CustomField,
-    ExactDuplicateGroupDto, FolderRecord, ImportSource, LoginUri, MaskedItemDto, NonLoginItem,
-    PasswordHistoryEntry, RevealedSecretDto, ReuseGroupDto, SecretString, SecurityAuditDto,
-    SiteClusterDto, UpdateItemPatchDto, VaultLoginItem, VaultSnapshotDto, WeakPasswordDto,
+    BreachedPasswordDto, ConflictGroupDto, ConflictKind, ConflictMergeSelectionDto, CustomField,
+    ExactDuplicateGroupDto, FolderRecord, ImportSource, LoginUri, MaskedItemDto,
+    Missing2faItemDto, NonLoginItem, PasswordHistoryEntry, RevealedSecretDto, ReuseGroupDto,
+    SecretString, SecurityAuditDto, SiteClusterDto, UnsecuredSiteDto, UpdateItemPatchDto,
+    VaultLoginItem, VaultSnapshotDto, WeakPasswordDto,
 };
 use crate::normalize::{
     canonical_uri_key, normalize_site, normalize_totp_secret, normalize_username,
@@ -25,6 +27,7 @@ struct SessionCheckpoint {
 
 pub struct VaultSession {
     session_salt: [u8; 32],
+    session_epoch: u64,
     pub sources: Vec<ImportSource>,
     pub folders: Vec<FolderRecord>,
     pub logins: Vec<VaultLoginItem>,
@@ -32,6 +35,10 @@ pub struct VaultSession {
     kept_separate_groups: HashSet<String>,
     undo_stack: Vec<SessionCheckpoint>,
     resolved_merges_count: usize,
+    breach_counts_by_token: HashMap<String, u64>,
+    breach_checked_tokens: HashSet<String>,
+    breach_checked_at: Option<String>,
+    checked_unique_passwords: usize,
 }
 
 impl Default for VaultSession {
@@ -50,6 +57,7 @@ impl VaultSession {
     pub fn new() -> Self {
         Self {
             session_salt: generate_session_salt(),
+            session_epoch: 0,
             sources: Vec::new(),
             folders: Vec::new(),
             logins: Vec::new(),
@@ -57,11 +65,16 @@ impl VaultSession {
             kept_separate_groups: HashSet::new(),
             undo_stack: Vec::new(),
             resolved_merges_count: 0,
+            breach_counts_by_token: HashMap::new(),
+            breach_checked_tokens: HashSet::new(),
+            breach_checked_at: None,
+            checked_unique_passwords: 0,
         }
     }
 
     /// Wipes all vault data from memory and rotates the per-session salt.
     pub fn clear(&mut self) {
+        self.session_epoch = self.session_epoch.wrapping_add(1);
         self.sources.clear();
         self.folders.clear();
         self.logins.clear();
@@ -69,8 +82,48 @@ impl VaultSession {
         self.kept_separate_groups.clear();
         self.undo_stack.clear();
         self.resolved_merges_count = 0;
+        self.breach_counts_by_token.clear();
+        self.breach_checked_tokens.clear();
+        self.breach_checked_at = None;
+        self.checked_unique_passwords = 0;
         self.session_salt.zeroize();
         self.session_salt = generate_session_salt();
+    }
+
+    /// Builds deduplicated `(salted_token, sha1_upper_hex)` candidates for HIBP k-Anonymity check,
+    /// returning `(session_epoch, candidates)` so stale in-flight scans are ignored after `clear()`.
+    pub fn collect_hibp_candidates(&self) -> (u64, Vec<(String, SecretString)>) {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for item in &self.logins {
+            if item.password.is_empty() {
+                continue;
+            }
+            let token = self.salted_password_token(item.password.as_str());
+            if seen.insert(token.clone()) {
+                let sha1_hex = breach::sha1_upper_hex(item.password.as_str().as_bytes());
+                out.push((token, sha1_hex));
+            }
+        }
+        (self.session_epoch, out)
+    }
+
+    /// Stores HIBP breach counts keyed by per-session salted password token, ignoring stale
+    /// scans whose `session_epoch` no longer matches (e.g. session was cleared mid-flight).
+    pub fn apply_breach_results(
+        &mut self,
+        epoch: u64,
+        breached_by_token: HashMap<String, u64>,
+        checked_tokens: HashSet<String>,
+    ) -> bool {
+        if self.session_epoch != epoch {
+            return false;
+        }
+        self.checked_unique_passwords = checked_tokens.len();
+        self.breach_checked_tokens = checked_tokens;
+        self.breach_counts_by_token = breached_by_token;
+        self.breach_checked_at = Some(Utc::now().to_rfc3339());
+        true
     }
 
     pub fn add_parsed_file(&mut self, parsed: ParsedVaultFile) {
@@ -98,6 +151,12 @@ impl VaultSession {
         self.logins.retain(|l| l.source_id != source_id);
         self.non_logins.retain(|n| n.source_id != source_id);
         self.undo_stack.clear();
+        if self.logins.is_empty() {
+            self.breach_counts_by_token.clear();
+            self.breach_checked_tokens.clear();
+            self.breach_checked_at = None;
+            self.checked_unique_passwords = 0;
+        }
         true
     }
 
@@ -273,6 +332,47 @@ impl VaultSession {
         item.site_display = site_display;
 
         Ok(item.name.clone())
+    }
+
+    /// Upgrades all public `http://` URIs on a single login item to `https://` under an undo
+    /// checkpoint (leaves local/LAN `http://` URIs untouched, strips explicit `:80`, deduplicates).
+    pub fn upgrade_item_uris_to_https(&mut self, item_id: &str) -> Result<usize, String> {
+        let Some(pos) = self.logins.iter().position(|l| l.id == item_id) else {
+            return Err("未找到目标条目".to_string());
+        };
+        let has_public_http = self.logins[pos]
+            .uris
+            .iter()
+            .any(|u| is_public_http_uri(&u.uri));
+        if !has_public_http {
+            return Err("该条目没有可升级的公网 HTTP 网址".to_string());
+        }
+
+        self.push_checkpoint();
+        let upgraded = apply_https_upgrade_to_item(&mut self.logins[pos]);
+        Ok(upgraded)
+    }
+
+    /// Atomically upgrades all public `http://` URIs across every affected login item under a
+    /// single undo checkpoint. Returns `(upgraded_items_count, upgraded_uris_count)`.
+    pub fn upgrade_all_items_uris_to_https(&mut self) -> (usize, usize) {
+        let affected_indices: Vec<usize> = self
+            .logins
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.uris.iter().any(|u| is_public_http_uri(&u.uri)))
+            .map(|(idx, _)| idx)
+            .collect();
+        if affected_indices.is_empty() {
+            return (0, 0);
+        }
+
+        self.push_checkpoint();
+        let mut total_uris = 0usize;
+        for idx in &affected_indices {
+            total_uris += apply_https_upgrade_to_item(&mut self.logins[*idx]);
+        }
+        (affected_indices.len(), total_uris)
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1010,11 +1110,97 @@ impl VaultSession {
                 .then_with(|| a.item.password_length.cmp(&b.item.password_length))
         });
 
+        let mut breached_items: Vec<BreachedPasswordDto> = Vec::new();
+        let mut unchecked_password_count = 0usize;
+        if self.breach_checked_at.is_some() {
+            for (i, item) in self.logins.iter().enumerate() {
+                if item.password.is_empty() {
+                    continue;
+                }
+                let token = self.salted_password_token(item.password.as_str());
+                if !self.breach_checked_tokens.contains(&token) {
+                    unchecked_password_count += 1;
+                    continue;
+                }
+                if let Some(&count) = self.breach_counts_by_token.get(&token) {
+                    if count > 0 {
+                        breached_items.push(BreachedPasswordDto {
+                            item: masked_items[i].clone(),
+                            breach_count: count,
+                        });
+                    }
+                }
+            }
+            breached_items.sort_by(|a, b| {
+                b.breach_count
+                    .cmp(&a.breach_count)
+                    .then_with(|| a.item.site_display.cmp(&b.item.site_display))
+            });
+        }
+
+        // Unsecured websites: public `http://` URIs (ignores localhost / RFC1918 LAN / .local)
+        let mut unsecured_items: Vec<UnsecuredSiteDto> = Vec::new();
+        for (i, item) in self.logins.iter().enumerate() {
+            let http_uris: Vec<String> = item
+                .uris
+                .iter()
+                .filter(|u| is_public_http_uri(&u.uri))
+                .map(|u| u.uri.trim().to_string())
+                .collect();
+            if !http_uris.is_empty() {
+                unsecured_items.push(UnsecuredSiteDto {
+                    item: masked_items[i].clone(),
+                    http_uris,
+                });
+            }
+        }
+        unsecured_items.sort_by(|a, b| a.item.site_display.cmp(&b.item.site_display));
+
+        // Inactive 2FA / Passkey-ready sites: items with password, no TOTP, and no Passkey
+        // whose site is known to support 2FA and/or Passkey
+        let mut missing_2fa_items: Vec<Missing2faItemDto> = Vec::new();
+        for (i, item) in self.logins.iter().enumerate() {
+            if item.password.is_empty() || item.totp.is_some() || !item.fido2_credentials.is_empty()
+            {
+                continue;
+            }
+            if let Some((supports_2fa, supports_passkey)) =
+                site_security_capabilities(&item.site_display)
+            {
+                missing_2fa_items.push(Missing2faItemDto {
+                    item: masked_items[i].clone(),
+                    supports_2fa,
+                    supports_passkey,
+                });
+            }
+        }
+        missing_2fa_items.sort_by(|a, b| {
+            b.supports_passkey
+                .cmp(&a.supports_passkey)
+                .then_with(|| a.item.site_display.cmp(&b.item.site_display))
+        });
+
+        let security_score = compute_watchtower_score(
+            self.logins.len(),
+            breached_items.len(),
+            reused_item_indices.len(),
+            weak_items.len(),
+            unsecured_items.len(),
+            missing_2fa_items.len(),
+        );
+
         SecurityAuditDto {
+            security_score,
             reuse_groups,
             reused_item_count: reused_item_indices.len(),
             weak_items,
             no_2fa_high_risk_count,
+            breached_items,
+            breach_checked_at: self.breach_checked_at.clone(),
+            checked_unique_passwords: self.checked_unique_passwords,
+            unchecked_password_count,
+            unsecured_items,
+            missing_2fa_items,
         }
     }
 
@@ -1061,6 +1247,275 @@ fn is_phone(norm_username: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')'));
     only_phone_chars && (7..=15).contains(&digits)
+}
+
+fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || is_cgnat
+}
+
+fn is_non_public_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_non_public_ipv4(mapped);
+    }
+    let seg0 = v6.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+    v6.is_loopback() || v6.is_unspecified() || is_ula || is_link_local
+}
+
+/// Returns true only for public `http://` URLs (ignoring localhost, private LAN/CGNAT IPs, `.local`).
+/// Never slices raw UTF-8 strings by byte index.
+pub fn is_public_http_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    let unbracketed = lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => !is_non_public_ipv4(v4),
+            std::net::IpAddr::V6(v6) => !is_non_public_ipv6(v6),
+        };
+    }
+    !(lower == "localhost"
+        || !lower.contains('.')
+        || lower.ends_with(".local")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa"))
+}
+
+/// Converts a single public `http://` URI to `https://` using `url::Url` (stripping explicit `:80`).
+fn upgrade_single_http_uri(raw: &str) -> Option<String> {
+    if !is_public_http_uri(raw) {
+        return None;
+    }
+    let mut parsed = url::Url::parse(raw.trim()).ok()?;
+    if parsed.port() == Some(80) {
+        let _ = parsed.set_port(None);
+    }
+    parsed.set_scheme("https").ok()?;
+    // Avoid appending a trailing `/` if the original bare-host URI had none
+    let had_path_slash = raw
+        .trim()
+        .get(7..)
+        .is_some_and(|after_scheme| after_scheme.contains('/'));
+    let mut out = parsed.to_string();
+    if !had_path_slash && out.ends_with('/') {
+        out.pop();
+    }
+    Some(out)
+}
+
+/// Upgrades all public `http://` URIs on `item`, deduplicating any resulting duplicate `https://`
+/// entries while preserving existing `match_type`/`extra` metadata, and refreshes `site_key`.
+fn apply_https_upgrade_to_item(item: &mut VaultLoginItem) -> usize {
+    let mut upgraded = 0usize;
+    let existing = std::mem::take(&mut item.uris);
+
+    // Pre-collect canonical keys of already-HTTPS URIs so upgrading `http://a` doesn't duplicate
+    // an existing `https://a` (preserving the existing HTTPS entry's match_type/extra).
+    let already_https_keys: HashSet<String> = existing
+        .iter()
+        .filter(|u| !is_public_http_uri(&u.uri))
+        .map(|u| canonical_uri_key(&u.uri))
+        .collect();
+
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut out: Vec<LoginUri> = Vec::with_capacity(existing.len());
+
+    for mut u in existing {
+        if let Some(https_uri) = upgrade_single_http_uri(&u.uri) {
+            upgraded += 1;
+            let key = canonical_uri_key(&https_uri);
+            if already_https_keys.contains(&key) || !seen_keys.insert(key) {
+                continue;
+            }
+            u.uri = https_uri;
+            out.push(u);
+        } else {
+            let key = canonical_uri_key(&u.uri);
+            if seen_keys.insert(key) {
+                out.push(u);
+            }
+        }
+    }
+
+    item.uris = out;
+    if upgraded > 0 {
+        item.revision_date = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        let (site_key, site_display) = normalize_site(&item.uris, &item.name);
+        item.site_key = site_key;
+        item.site_display = site_display;
+    }
+    upgraded
+}
+
+/// Curated Watchtower database of major global & Chinese services that support 2FA / Passkey.
+/// Returns `Some((supports_2fa, supports_passkey))`.
+pub fn site_security_capabilities(site_display: &str) -> Option<(bool, bool)> {
+    let domain = site_display.trim().to_ascii_lowercase();
+    match domain.as_str() {
+        // Sites supporting BOTH 2FA and Passkeys
+        "google.com"
+        | "apple.com"
+        | "icloud.com"
+        | "github.com"
+        | "microsoft.com"
+        | "live.com"
+        | "outlook.com"
+        | "amazon.com"
+        | "amazon.co.jp"
+        | "cloudflare.com"
+        | "paypal.com"
+        | "x.com"
+        | "twitter.com"
+        | "discord.com"
+        | "openai.com"
+        | "chatgpt.com"
+        | "stripe.com"
+        | "notion.so"
+        | "figma.com"
+        | "vercel.com"
+        | "linear.app"
+        | "shopify.com"
+        | "ebay.com"
+        | "adobe.com"
+        | "dropbox.com"
+        | "linkedin.com"
+        | "facebook.com"
+        | "instagram.com"
+        | "tiktok.com"
+        | "binance.com"
+        | "okx.com"
+        | "bybit.com"
+        | "coinbase.com"
+        | "kraken.com"
+        | "playstation.com"
+        | "sony.com"
+        | "nintendo.com"
+        | "uber.com"
+        | "airbnb.com"
+        | "whatsapp.com"
+        | "1password.com"
+        | "bitwarden.com"
+        | "tailscale.com"
+        | "npmjs.com"
+        | "pypi.org"
+        | "gitlab.com"
+        | "atlassian.com"
+        | "slack.com"
+        | "zoom.us"
+        | "reddit.com"
+        | "office.com"
+        | "linux.do" => Some((true, true)),
+
+        // Sites supporting 2FA (TOTP / App / Hardware)
+        "steampowered.com"
+        | "steamcommunity.com"
+        | "epicgames.com"
+        | "twitch.tv"
+        | "docker.com"
+        | "digitalocean.com"
+        | "hetzner.com"
+        | "vultr.com"
+        | "linode.com"
+        | "oracle.com"
+        | "heroku.com"
+        | "netlify.com"
+        | "supabase.com"
+        | "render.com"
+        | "fly.io"
+        | "sentry.io"
+        | "synology.com"
+        | "wordpress.com"
+        | "evernote.com"
+        | "yinxiang.com"
+        | "v2ex.com"
+        | "namecheap.com"
+        | "porkbun.com"
+        | "godaddy.com"
+        | "proton.me"
+        | "protonmail.com"
+        | "fastmail.com"
+        | "tuta.com"
+        | "anthropic.com"
+        | "claude.ai"
+        | "huggingface.co"
+        | "telegram.org"
+        | "telegram.me"
+        | "aliyun.com"
+        | "alibabacloud.com"
+        | "taobao.com"
+        | "alipay.com"
+        | "tencent.com"
+        | "qq.com"
+        | "wechat.com"
+        | "bilibili.com"
+        | "weibo.com"
+        | "jd.com"
+        | "baidu.com"
+        | "163.com"
+        | "126.com"
+        | "zhihu.com"
+        | "douban.com"
+        | "feishu.cn"
+        | "larksuite.com"
+        | "gitee.com"
+        | "coding.net"
+        | "huawei.com"
+        | "xiaomi.com"
+        | "mi.com"
+        | "dmit.io"
+        | "bandwagonhost.com"
+        | "bwh81.net"
+        | "wise.com"
+        | "revolut.com"
+        | "interactivebrokers.com"
+        | "futunn.com"
+        | "moomoo.com" => Some((true, false)),
+
+        _ => None,
+    }
+}
+
+fn compute_watchtower_score(
+    total_logins: usize,
+    breached_count: usize,
+    reused_count: usize,
+    weak_count: usize,
+    unsecured_count: usize,
+    missing_2fa_count: usize,
+) -> u8 {
+    if total_logins == 0 {
+        return 100;
+    }
+    let total = total_logins as f64;
+    let penalty_breach = ((breached_count as f64 / total) * 55.0).min(40.0)
+        + if breached_count > 0 { 8.0 } else { 0.0 };
+    let penalty_weak = ((weak_count as f64 / total) * 35.0).min(25.0);
+    let penalty_reuse = ((reused_count as f64 / total) * 30.0).min(22.0);
+    let penalty_2fa = ((missing_2fa_count as f64 / total) * 18.0).min(12.0);
+    let penalty_http = ((unsecured_count as f64 / total) * 12.0).min(8.0);
+
+    let score = (100.0 - penalty_breach - penalty_weak - penalty_reuse - penalty_2fa - penalty_http)
+        .round()
+        .clamp(0.0, 100.0);
+    score as u8
 }
 
 fn has_conflicting_totp(logins: &[VaultLoginItem], indices: &[usize]) -> bool {
@@ -2228,5 +2683,164 @@ GitHub,https://github.com,alice,OldWeakPass1,Initial note,\n";
             f.name.as_deref() == Some("备用登录名")
                 && f.value.as_ref().map(|v| v.as_str()) == Some("alicehandle")
         }));
+    }
+
+    #[test]
+    fn test_watchtower_http_upgrade_2fa_detection_and_score() {
+        let csv = "Title,URL,Username,Password,Notes,OTPAuth\n\
+GitHub,http://github.com/login,alice,X9!vQ2#mK8$pL5&rT7*wZ,,\n\
+NAS,http://192.168.1.5:5000,admin,X9!vQ2#mK8$pL5&rT7*wA,,\n\
+Local,http://localhost:3000,dev,X9!vQ2#mK8$pL5&rT7*wB,,\n";
+
+        let mut session = VaultSession::new();
+        session.add_parsed_file(
+            parse_csv_str(csv, SourceKind::AppleCsv, "s1", "wt.csv", true).unwrap(),
+        );
+        let snap = session.build_snapshot();
+
+        // Only public http://github.com is flagged; LAN IP & localhost are ignored
+        assert_eq!(snap.audit.unsecured_items.len(), 1);
+        assert_eq!(snap.audit.unsecured_items[0].item.site_display, "github.com");
+
+        // GitHub is known to support both 2FA & Passkey and currently has neither
+        assert_eq!(snap.audit.missing_2fa_items.len(), 1);
+        assert!(snap.audit.missing_2fa_items[0].supports_2fa);
+        assert!(snap.audit.missing_2fa_items[0].supports_passkey);
+        assert!(snap.audit.security_score < 100);
+
+        // 1-click upgrade HTTP -> HTTPS resolves unsecured warning and supports undo
+        let gh_id = snap.audit.unsecured_items[0].item.id.clone();
+        let upgraded = session.upgrade_item_uris_to_https(&gh_id).unwrap();
+        assert_eq!(upgraded, 1);
+        let snap2 = session.build_snapshot();
+        assert_eq!(snap2.audit.unsecured_items.len(), 0);
+        assert!(snap2.audit.security_score >= snap.audit.security_score);
+
+        assert!(session.undo());
+        assert_eq!(session.build_snapshot().audit.unsecured_items.len(), 1);
+    }
+
+    #[test]
+    fn test_watchtower_edge_cases_utf8_cgnat_dedup_batch_and_epoch() {
+        // 1. Non-ASCII UTF-8 strings >= 8 bytes must never panic in is_public_http_uri
+        assert!(!is_public_http_uri("登录地址测试字符串"));
+        assert!(!is_public_http_uri("  登录地址测试  "));
+        // 2. CGNAT / Tailscale, 0.0.0.0, IPv6 ULA/link-local, IPv4-mapped LAN must be ignored
+        assert!(!is_public_http_uri("http://100.64.0.12:8080"));
+        assert!(!is_public_http_uri("http://0.0.0.0:3000"));
+        assert!(!is_public_http_uri("http://[::1]:8000"));
+        assert!(!is_public_http_uri("http://[fe80::1]/admin"));
+        assert!(!is_public_http_uri("http://[fd00::1234]/"));
+        assert!(!is_public_http_uri("http://[::ffff:192.168.1.10]/"));
+        assert!(!is_public_http_uri("http://nas:5000"));
+        // 3. Public HTTP with leading whitespace & explicit :80 is detected & cleanly upgraded
+        assert!(is_public_http_uri("  HTTP://example.com:80/login "));
+        assert_eq!(
+            upgrade_single_http_uri("  HTTP://example.com:80/login ").as_deref(),
+            Some("https://example.com/login")
+        );
+        assert_eq!(
+            upgrade_single_http_uri("http://example.com").as_deref(),
+            Some("https://example.com")
+        );
+
+        // 4. Duplicate HTTPS deduplication + empty-password 2FA skip + batch HTTPS upgrade + undo
+        let bw_json = r#"{
+            "encrypted": false,
+            "folders": [],
+            "items": [
+                {
+                    "id": "i1",
+                    "type": 1,
+                    "name": "Example",
+                    "login": {
+                        "uris": [
+                            { "uri": "  http://example.com:80/login" },
+                            { "uri": "https://example.com/login", "match": 1 }
+                        ],
+                        "username": "alice",
+                        "password": "StrongUniquePassword!91"
+                    }
+                },
+                {
+                    "id": "i2",
+                    "type": 1,
+                    "name": "Blog",
+                    "login": {
+                        "uris": [{ "uri": "http://blog.example.org" }],
+                        "username": "alice",
+                        "password": "StrongUniquePassword!92"
+                    }
+                },
+                {
+                    "id": "i3",
+                    "type": 1,
+                    "name": "GitHub OAuth Bookmark",
+                    "login": {
+                        "uris": [{ "uri": "https://github.com" }],
+                        "username": "alice",
+                        "password": ""
+                    }
+                }
+            ]
+        }"#;
+
+        let mut session = VaultSession::new();
+        session.add_parsed_file(
+            parse_bitwarden_json_str(bw_json, "s1", "bw.json", true).unwrap(),
+        );
+        let snap = session.build_snapshot();
+        assert_eq!(snap.audit.unsecured_items.len(), 2);
+        // Empty-password GitHub bookmark should NOT trigger missing_2fa warning
+        assert_eq!(snap.audit.missing_2fa_items.len(), 0);
+
+        let (items_upgraded, uris_upgraded) = session.upgrade_all_items_uris_to_https();
+        assert_eq!(items_upgraded, 2);
+        assert_eq!(uris_upgraded, 2);
+        // i1 should have deduplicated http+https into a single https entry preserving match_type=1
+        let i1 = session
+            .logins
+            .iter()
+            .find(|l| l.original_id.as_deref() == Some("i1"))
+            .unwrap();
+        assert_eq!(i1.uris.len(), 1);
+        assert_eq!(i1.uris[0].uri, "https://example.com/login");
+        assert_eq!(i1.uris[0].match_type, Some(serde_json::json!(1)));
+        assert_eq!(session.build_snapshot().audit.unsecured_items.len(), 0);
+
+        // Single undo restores both items at once
+        assert!(session.undo());
+        assert_eq!(session.build_snapshot().audit.unsecured_items.len(), 2);
+
+        // 5. HIBP unchecked_password_count & session_epoch stale guard
+        let (epoch, candidates) = session.collect_hibp_candidates();
+        let checked_tokens: HashSet<String> =
+            candidates.iter().map(|(tok, _)| tok.clone()).collect();
+        assert!(session.apply_breach_results(epoch, HashMap::new(), checked_tokens));
+        assert_eq!(session.build_snapshot().audit.unchecked_password_count, 0);
+
+        // Editing i1 password makes 1 password unchecked until next scan
+        let i1_id = session.logins[0].id.clone();
+        session
+            .update_item(
+                &i1_id,
+                UpdateItemPatchDto {
+                    name: "Example".to_string(),
+                    username: "alice".to_string(),
+                    password: Some("BrandNewUncheckedPassword!99".to_string()),
+                    totp: None,
+                    notes: None,
+                    uris: vec!["https://example.com/login".to_string()],
+                    folder_name: None,
+                    favorite: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(session.build_snapshot().audit.unchecked_password_count, 1);
+
+        // Clearing session bumps epoch so stale in-flight HIBP results are rejected
+        session.clear();
+        assert!(!session.apply_breach_results(epoch, HashMap::new(), HashSet::new()));
+        assert!(session.build_snapshot().audit.breach_checked_at.is_none());
     }
 }

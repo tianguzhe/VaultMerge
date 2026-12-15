@@ -93,11 +93,34 @@ export interface WeakPasswordDto {
   suggestions: string[];
 }
 
+export interface BreachedPasswordDto {
+  item: MaskedItemDto;
+  breachCount: number;
+}
+
+export interface UnsecuredSiteDto {
+  item: MaskedItemDto;
+  httpUris: string[];
+}
+
+export interface Missing2faItemDto {
+  item: MaskedItemDto;
+  supports2fa: boolean;
+  supportsPasskey: boolean;
+}
+
 export interface SecurityAuditDto {
+  securityScore: number;
   reuseGroups: ReuseGroupDto[];
   reusedItemCount: number;
   weakItems: WeakPasswordDto[];
   no2faHighRiskCount: number;
+  breachedItems: BreachedPasswordDto[];
+  breachCheckedAt: string | null;
+  checkedUniquePasswords: number;
+  uncheckedPasswordCount: number;
+  unsecuredItems: UnsecuredSiteDto[];
+  missing2faItems: Missing2faItemDto[];
 }
 
 export interface VaultSnapshotDto {

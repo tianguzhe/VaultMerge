@@ -91,27 +91,48 @@ export function OverviewView({
           </div>
         </div>
 
-        <div className="stat-card">
+        <div
+          className="stat-card"
+          style={{ cursor: "pointer" }}
+          onClick={() => onNavigate("audit")}
+          title="点击进入 Watchtower 安全瞭望台"
+        >
           <div className="stat-label">
-            <span>安全风险条目</span>
-            <ShieldAlert size={15} color="#f43f5e" />
+            <span>Watchtower 安全评分</span>
+            <ShieldAlert
+              size={15}
+              color={
+                snapshot.audit.securityScore >= 85
+                  ? "#10b981"
+                  : snapshot.audit.securityScore >= 65
+                  ? "#f59e0b"
+                  : "#f43f5e"
+              }
+            />
           </div>
           <div
             className="stat-value"
             style={{
               color:
-                snapshot.audit.reusedItemCount +
-                  snapshot.audit.weakItems.length >
-                0
-                  ? "#fb7185"
-                  : "var(--text-primary)",
+                snapshot.totalLoginItems === 0
+                  ? "var(--text-primary)"
+                  : snapshot.audit.securityScore >= 85
+                  ? "#34d399"
+                  : snapshot.audit.securityScore >= 65
+                  ? "#fbbf24"
+                  : "#fb7185",
             }}
           >
-            {snapshot.audit.reusedItemCount} / {snapshot.audit.weakItems.length}
+            {snapshot.totalLoginItems === 0 ? "—" : `${snapshot.audit.securityScore}/100`}
           </div>
           <div className="stat-sub">
-            跨站复用条目 / zxcvbn 弱密码（无 2FA 高危{" "}
-            {snapshot.audit.no2faHighRiskCount}）
+            复用 {snapshot.audit.reusedItemCount} · 弱密 {snapshot.audit.weakItems.length}
+            {snapshot.audit.breachCheckedAt
+              ? ` · 泄露 ${snapshot.audit.breachedItems.length}`
+              : ""}
+            {snapshot.audit.unsecuredItems.length > 0
+              ? ` · HTTP ${snapshot.audit.unsecuredItems.length}`
+              : ""}
           </div>
         </div>
       </div>

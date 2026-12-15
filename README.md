@@ -20,9 +20,13 @@
 - **无损归档**：自动合并全部 Passkey、URI、备注、自定义字段，将未选中的旧密码归档进 `passwordHistory`，不同登录名保存为「备用登录名」，不同 2FA 保存为隐藏字段「备用 TOTP」。
 - **完整编辑 / 整站删除 / 撤销**：支持行内编辑（含 20 位强密码生成）、单条/整站/批量删除、手动勾选任意条目合并以及最多 30 步撤销。
 
-### 4. 安全审计
+### 4. Watchtower 安全瞭望台
+- **安全健康总分（0–100）**：综合评估泄露密码、跨站复用、弱密码、未开 2FA 与不安全 HTTP 网址，点击五大维度卡片直达对应清单。
+- **泄露密码检测（HIBP k-Anonymity）**：纯 Rust 实现 SHA-1 与 `Add-Padding` 匿名协议，仅发送前 5 位哈希前缀，完整比对在本地完成且 SHA-1 摘要强制 `ZeroizeOnDrop` 擦除；默认离线不自动外联，仅在用户手动触发时校验，并对新增/修改后的未检密码主动提醒。
 - **跨站复用密码检测**：基于会话内随机加盐 SHA-256 哈希分组，不暴露明文特征。
 - **弱密码评估**：集成 Rust 侧 `zxcvbn` 离线强度评分与中文化风险建议，标出无 2FA 高危账号。
+- **可开启 2FA / Passkey 站点提示**：内置覆盖约 100 个国内外主流平台的能力表，标出支持二步验证或通行密钥但尚未开启的账号。
+- **不安全 HTTP 检测与一键升级 HTTPS**：自动识别公网明文 `http://` 网址（排除 `localhost`、局域网 RFC1918、Tailscale/CGNAT 与 IPv6 内网），支持单条或全部一键原子升级为 `https://`（自动剥离 `:80` 并去重，支持撤销）。
 
 ### 5. 原生 Bitwarden / Vaultwarden 云端直连同步
 - 可配置任意自托管 Vaultwarden 或官方 Bitwarden 服务器地址，自动 `/identity/accounts/prelogin` 探测 `PBKDF2-SHA256` / `Argon2id` 参数，支持 **2FA 两步验证**与现代单条目独立密钥（`cipher.key`）及 Vaultwarden 1.37+ `encryptedFor` 协议。
@@ -43,4 +47,7 @@ npm run build
 # 运行 Rust 单元测试与 Clippy 严格检查
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+
+# 打包发布（macOS .dmg / .app）
+npm run tauri build
 ```
