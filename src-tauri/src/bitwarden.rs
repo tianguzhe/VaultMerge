@@ -585,14 +585,89 @@ pub async fn authenticate(
     })))
 }
 
-fn extract_jwt_sub(jwt: &str) -> Option<String> {
+fn extract_jwt_claim_str(jwt: &str, key: &str) -> Option<String> {
     let payload_b64 = jwt.split('.').nth(1)?;
     let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let val: Value = serde_json::from_slice(&bytes).ok()?;
     val.as_object()
-        .and_then(|o| get_json_ci(o, "sub"))
+        .and_then(|o| get_json_ci(o, key))
         .and_then(Value::as_str)
         .map(ToString::to_string)
+}
+
+fn extract_jwt_sub(jwt: &str) -> Option<String> {
+    extract_jwt_claim_str(jwt, "sub")
+}
+
+fn extract_jwt_exp(jwt: &str) -> Option<i64> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    val.as_object()
+        .and_then(|o| get_json_ci(o, "exp"))
+        .and_then(Value::as_i64)
+}
+
+/// Automatically refreshes `conn.access_token` via `refresh_token` if the JWT expires within 120s.
+async fn ensure_fresh_access_token(
+    conn: &mut BitwardenConnection,
+    client: &Client,
+) -> Result<(), String> {
+    let now = Utc::now().timestamp();
+    let needs_refresh = extract_jwt_exp(conn.access_token.as_str())
+        .is_some_and(|exp| exp <= now + 120);
+    if !needs_refresh {
+        return Ok(());
+    }
+
+    let Some(rt) = conn
+        .refresh_token
+        .as_ref()
+        .filter(|t| !t.is_empty())
+    else {
+        return Ok(());
+    };
+
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("client_id", "desktop"),
+        ("refresh_token", rt.as_str()),
+    ];
+    let token_url = format!("{}/identity/connect/token", conn.server_url);
+    let resp = client
+        .post(&token_url)
+        .header("Bitwarden-Client-Name", "desktop")
+        .header("Bitwarden-Client-Version", "2025.1.0")
+        .header("Device-Type", device_type_code())
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| format!("刷新登录令牌网络失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "云端登录会话已过期（HTTP {}），请点击「断开并擦除密钥」后重新登录",
+            resp.status()
+        ));
+    }
+
+    let resp_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析刷新令牌响应失败: {e}"))?;
+    let Some(obj) = resp_json.as_object() else {
+        return Err("刷新令牌响应格式异常".to_string());
+    };
+    if let Some(new_access) = get_json_ci(obj, "access_token").and_then(Value::as_str) {
+        conn.access_token = SecretString::from(new_access);
+        if conn.user_id.is_none() {
+            conn.user_id = extract_jwt_sub(new_access);
+        }
+    }
+    if let Some(new_refresh) = get_json_ci(obj, "refresh_token").and_then(Value::as_str) {
+        conn.refresh_token = Some(SecretString::from(new_refresh));
+    }
+    Ok(())
 }
 
 fn parse_two_factor_providers(val: &Value) -> Vec<TwoFactorProviderDto> {
@@ -657,6 +732,7 @@ fn parse_two_factor_providers(val: &Value) -> Vec<TwoFactorProviderDto> {
 /// and returns a `ParsedVaultFile` ready to load into `VaultSession` as the primary source.
 pub async fn pull_sync(conn: &mut BitwardenConnection) -> Result<ParsedVaultFile, String> {
     let client = build_http_client()?;
+    ensure_fresh_access_token(conn, &client).await?;
     let sync_url = format!("{}/api/sync", conn.server_url);
 
     let resp = client
@@ -1109,6 +1185,20 @@ pub fn parse_sync_response_json(
             let (site_key, site_display) = normalize_site(&uris, &name);
             let normalized_username = normalize_username(&username);
 
+            let mut raw_login_extra = Map::new();
+            if let Some(l_obj) = login_obj {
+                if let Some(prd) = get_json_ci(l_obj, "passwordrevisiondate") {
+                    if !prd.is_null() {
+                        raw_login_extra.insert("passwordRevisionDate".to_string(), prd.clone());
+                    }
+                }
+                if let Some(af) = get_json_ci(l_obj, "autofillonpageload") {
+                    if !af.is_null() {
+                        raw_login_extra.insert("autofillOnPageLoad".to_string(), af.clone());
+                    }
+                }
+            }
+
             let item = VaultLoginItem {
                 id: Uuid::new_v4().to_string(),
                 original_id: Some(server_id.clone()),
@@ -1137,7 +1227,7 @@ pub fn parse_sync_response_json(
                 creation_date,
                 revision_date,
                 raw_extra: Map::new(),
-                raw_login_extra: Map::new(),
+                raw_login_extra,
             };
 
             baseline_ciphers.insert(
@@ -1413,6 +1503,7 @@ pub async fn restore_trashed_ciphers(
     }
 
     let client = build_http_client()?;
+    ensure_fresh_access_token(conn, &client).await?;
     let mut restored_count = 0usize;
     let mut errors = Vec::new();
 
@@ -1507,6 +1598,7 @@ pub async fn execute_sync_writeback(
     let backup_path = write_presync_backup_snapshot(conn, backup_dir)?;
 
     let client = build_http_client()?;
+    ensure_fresh_access_token(conn, &client).await?;
     let mut folders_created = 0usize;
     let mut created_count = 0usize;
     let mut updated_count = 0usize;
@@ -1822,6 +1914,7 @@ pub async fn repair_missing_uri_checksums(
 
     let backup_path = write_presync_backup_snapshot(conn, backup_dir)?;
     let client = build_http_client()?;
+    ensure_fresh_access_token(conn, &client).await?;
     let mut updated_count = 0usize;
     let mut errors = Vec::new();
 
@@ -1981,8 +2074,10 @@ pub fn build_encrypted_cipher_payload(
         }));
     }
 
-    let mut history_json = Vec::with_capacity(item.password_history.len());
-    for h in &item.password_history {
+    let mut sorted_history: Vec<&PasswordHistoryEntry> = item.password_history.iter().collect();
+    sorted_history.sort_by(|a, b| b.last_used_date.cmp(&a.last_used_date));
+    let mut history_json = Vec::with_capacity(sorted_history.len());
+    for h in sorted_history {
         history_json.push(serde_json::json!({
             "lastUsedDate": h.last_used_date,
             "password": encrypt_string(h.password.as_str(), key).map_err(|e| e.to_string())?,
@@ -1990,50 +2085,61 @@ pub fn build_encrypted_cipher_payload(
     }
 
     let mut fido2_json = Vec::with_capacity(item.fido2_credentials.len());
+    let fallback_creation = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     for c in &item.fido2_credentials {
         let mut obj = Map::new();
         obj.insert(
             "credentialId".to_string(),
             Value::String(encrypt_string(&c.credential_id, key).map_err(|e| e.to_string())?),
         );
-        if let Some(v) = &c.key_type {
-            obj.insert("keyType".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.key_algorithm {
-            obj.insert("keyAlgorithm".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.key_curve {
-            obj.insert("keyCurve".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.key_value {
-            obj.insert("keyValue".to_string(), Value::String(encrypt_string(v.as_str(), key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.rp_id {
-            obj.insert("rpId".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.user_handle {
-            obj.insert("userHandle".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.user_name {
-            obj.insert("userName".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.counter {
-            obj.insert("counter".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.rp_name {
-            obj.insert("rpName".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.user_display_name {
-            obj.insert("userDisplayName".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.discoverable {
-            obj.insert("discoverable".to_string(), Value::String(encrypt_string(v, key).map_err(|e| e.to_string())?));
-        }
-        if let Some(v) = &c.creation_date {
-            obj.insert("creationDate".to_string(), Value::String(v.clone()));
-        }
+        obj.insert("keyType".to_string(), enc_opt(c.key_type.as_deref())?);
+        obj.insert(
+            "keyAlgorithm".to_string(),
+            enc_opt(c.key_algorithm.as_deref())?,
+        );
+        obj.insert("keyCurve".to_string(), enc_opt(c.key_curve.as_deref())?);
+        obj.insert(
+            "keyValue".to_string(),
+            enc_opt(c.key_value.as_ref().map(|v| v.as_str()))?,
+        );
+        obj.insert("rpId".to_string(), enc_opt(c.rp_id.as_deref())?);
+        obj.insert(
+            "userHandle".to_string(),
+            enc_opt(c.user_handle.as_deref())?,
+        );
+        obj.insert("userName".to_string(), enc_opt(c.user_name.as_deref())?);
+        obj.insert("counter".to_string(), enc_opt(c.counter.as_deref())?);
+        obj.insert("rpName".to_string(), enc_opt(c.rp_name.as_deref())?);
+        obj.insert(
+            "userDisplayName".to_string(),
+            enc_opt(c.user_display_name.as_deref())?,
+        );
+        obj.insert(
+            "discoverable".to_string(),
+            enc_opt(c.discoverable.as_deref())?,
+        );
+        obj.insert(
+            "creationDate".to_string(),
+            Value::String(
+                c.creation_date
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| fallback_creation.clone()),
+            ),
+        );
         fido2_json.push(Value::Object(obj));
     }
+
+    let preserved_pwd_rev = item
+        .raw_login_extra
+        .get("passwordRevisionDate")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let preserved_autofill = item
+        .raw_login_extra
+        .get("autofillOnPageLoad")
+        .cloned()
+        .unwrap_or(Value::Null);
 
     let mut login_map = Map::new();
     login_map.insert(
@@ -2043,9 +2149,9 @@ pub fn build_encrypted_cipher_payload(
     login_map.insert("uris".to_string(), Value::Array(uris_json));
     login_map.insert("username".to_string(), enc_username);
     login_map.insert("password".to_string(), enc_password);
-    login_map.insert("passwordRevisionDate".to_string(), Value::Null);
+    login_map.insert("passwordRevisionDate".to_string(), preserved_pwd_rev);
     login_map.insert("totp".to_string(), enc_totp);
-    login_map.insert("autofillOnPageLoad".to_string(), Value::Null);
+    login_map.insert("autofillOnPageLoad".to_string(), preserved_autofill);
     // Always send `fido2Credentials` (including `[]`) so removing the last Passkey clears it on server
     login_map.insert("fido2Credentials".to_string(), Value::Array(fido2_json));
 
@@ -2078,11 +2184,9 @@ pub fn build_encrypted_cipher_payload(
         "reprompt".to_string(),
         Value::Number(item.reprompt.unwrap_or(0).into()),
     );
-    // Always send `fields` (including `[]`) so removing custom fields clears them on server
+    // Always send `fields` and `passwordHistory` (including `[]`) to match official Bitwarden schema
     root.insert("fields".to_string(), Value::Array(fields_json));
-    if !history_json.is_empty() {
-        root.insert("passwordHistory".to_string(), Value::Array(history_json));
-    }
+    root.insert("passwordHistory".to_string(), Value::Array(history_json));
     root.insert("login".to_string(), Value::Object(login_map));
 
     Ok(Value::Object(root))
@@ -2401,5 +2505,64 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
         assert!(response_has_login_uris(&payload));
         // Even when item has 0 Passkeys, `fido2Credentials` must be explicitly `[]` so deletions sync
         assert_eq!(payload["login"]["fido2Credentials"], serde_json::json!([]));
+        assert_eq!(payload["passwordHistory"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn test_protocol_preserves_login_metadata_fido2_schema_and_jwt_exp() {
+        let user_key = make_test_sym_key();
+        let bw_json = r#"{
+            "encrypted": false,
+            "folders": [],
+            "items": [{
+                "id": "ms-proto-1",
+                "type": 1,
+                "name": "Microsoft",
+                "login": {
+                    "uris": [{ "uri": "https://login.microsoft.com" }],
+                    "username": "alice@example.com",
+                    "password": "StrongPassword!123",
+                    "passwordRevisionDate": "2025-10-01T08:00:00.000Z",
+                    "autofillOnPageLoad": true,
+                    "fido2Credentials": [{
+                        "credentialId": "cred-abc-123",
+                        "rpId": "login.microsoft.com",
+                        "keyValue": "secret-pem"
+                    }]
+                }
+            }]
+        }"#;
+        let parsed = parse_bitwarden_json_str(bw_json, "s1", "bw.json", true).unwrap();
+        let payload = build_encrypted_cipher_payload(
+            &parsed.logins[0],
+            None,
+            &user_key,
+            Some("user-1"),
+            Some("ms-proto-1"),
+            None,
+        )
+        .unwrap();
+
+        // Preserved login metadata must NOT be wiped to null
+        assert_eq!(
+            payload["login"]["passwordRevisionDate"],
+            serde_json::json!("2025-10-01T08:00:00.000Z")
+        );
+        assert_eq!(
+            payload["login"]["autofillOnPageLoad"],
+            serde_json::json!(true)
+        );
+        // FIDO2 credential must include explicit nullable keys + non-empty ISO creationDate fallback
+        let fido = &payload["login"]["fido2Credentials"][0];
+        assert!(fido["creationDate"].as_str().is_some_and(|s| s.ends_with('Z')));
+        assert!(fido.as_object().unwrap().contains_key("userDisplayName"));
+        assert!(fido["userDisplayName"].is_null());
+
+        // JWT exp extraction helper works for standard Base64URL JWT payloads
+        let header = URL_SAFE_NO_PAD.encode(b"{\"alg\":\"HS256\"}");
+        let claims = URL_SAFE_NO_PAD.encode(b"{\"sub\":\"u-42\",\"exp\":1893456000}");
+        let fake_jwt = format!("{header}.{claims}.sig");
+        assert_eq!(extract_jwt_sub(&fake_jwt).as_deref(), Some("u-42"));
+        assert_eq!(extract_jwt_exp(&fake_jwt), Some(1_893_456_000));
     }
 }

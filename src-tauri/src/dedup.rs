@@ -459,7 +459,8 @@ impl VaultSession {
 
         if let Some(new_pwd) = patch.password.take() {
             let old_pwd = item.password.as_str().to_string();
-            if !old_pwd.is_empty() && old_pwd != new_pwd {
+            let pwd_changed = old_pwd != new_pwd;
+            if !old_pwd.is_empty() && pwd_changed {
                 let already_in_history = item
                     .password_history
                     .iter()
@@ -475,6 +476,14 @@ impl VaultSession {
                         password: SecretString::from(old_pwd),
                     });
                 }
+            }
+            if pwd_changed && !new_pwd.is_empty() {
+                item.raw_login_extra.insert(
+                    "passwordRevisionDate".to_string(),
+                    serde_json::Value::String(
+                        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    ),
+                );
             }
             item.password = SecretString::from(new_pwd);
         }
@@ -1924,6 +1933,17 @@ pub fn merge_into_winner(
                 .is_none_or(|w_rev| other_rev > w_rev)
             {
                 winner.revision_date = Some(other_rev.clone());
+            }
+        }
+
+        // Preserve `passwordRevisionDate` and `autofillOnPageLoad` if winner lacks them
+        for key in ["passwordRevisionDate", "autofillOnPageLoad"] {
+            if !winner.raw_login_extra.contains_key(key) {
+                if let Some(v) = other.raw_login_extra.get(key) {
+                    if !v.is_null() {
+                        winner.raw_login_extra.insert(key.to_string(), v.clone());
+                    }
+                }
             }
         }
 
