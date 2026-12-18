@@ -105,7 +105,10 @@ export function LocalVault({ status, onLocked, onMinutes, canSave, canOpen, busy
             </select>
           </label>
           <span>锁定后通过 Touch ID 或 Mac 登录密码解锁。已保存的本地修改保留，未提交的表单会关闭。</span>
-        </> : <span>当前设备无法使用 macOS 系统认证，未启用自动锁定。</span>}
+        </> : <span>{/* Session lock is backed only by macOS owner authentication for now. */}
+          {navigator.userAgent.includes("Windows")
+            ? "Windows 版暂不支持自动锁定。离开电脑前请使用「清空内存并重置」或关闭应用。"
+            : "当前设备无法使用 macOS 系统认证，未启用自动锁定。"}</span>}
         {canSave && <button className="btn" disabled={pending} onClick={() => {
           setPassword("");
           setConfirm("");
