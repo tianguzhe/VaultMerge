@@ -795,12 +795,15 @@ async fn unlock_session(app: AppHandle) -> Result<(), String> {
         .await.map_err(|_| "无法启动系统认证")?
 }
 
-#[tauri::command(async)]
-fn save_local_vault(path: PathBuf, password: String, state: State<'_, AppState>) -> Result<(), String> {
+// Argon2id in seal/read_version takes ~64 MiB and hundreds of ms, so it runs on the blocking
+// pool instead of an async worker. The std session lock is only taken in synchronous
+// statements before or after the await, never held across it.
+#[tauri::command]
+async fn save_local_vault(path: PathBuf, password: String, state: State<'_, AppState>) -> Result<(), String> {
     let password = zeroize::Zeroizing::new(password);
-    // Release the session lock before the slow key derivation and file write.
     let plaintext = local_vault::plaintext(&*state.lock_session()?)?;
-    local_vault::seal(plaintext, &path, &password)
+    tauri::async_runtime::spawn_blocking(move || local_vault::seal(plaintext, &path, &password))
+        .await.map_err(|_| "无法保存加密备份")?
 }
 
 #[tauri::command]
@@ -822,18 +825,20 @@ fn snapshot_directory(app: AppHandle) -> Result<PathBuf, String> {
     resolve_backup_dir(None, &app)
 }
 
-#[tauri::command(async)]
-fn compare_snapshot(path: PathBuf, password: String, state: State<'_, AppState>) -> Result<versions::Comparison, String> {
+#[tauri::command]
+async fn compare_snapshot(path: PathBuf, password: String, state: State<'_, AppState>) -> Result<versions::Comparison, String> {
     let password = zeroize::Zeroizing::new(password);
-    let (backup, digest) = local_vault::read_version(&path, &password)?;
+    let (backup, digest) = tauri::async_runtime::spawn_blocking(move || local_vault::read_version(&path, &password))
+        .await.map_err(|_| "无法读取加密备份")??;
     let session = state.lock_session()?;
     Ok(versions::compare(&session, &backup.logins, digest))
 }
 
-#[tauri::command(async)]
-fn restore_snapshot_field(path: PathBuf, password: String, request: versions::Restore, state: State<'_, AppState>) -> Result<VaultSnapshotDto, String> {
+#[tauri::command]
+async fn restore_snapshot_field(path: PathBuf, password: String, request: versions::Restore, state: State<'_, AppState>) -> Result<VaultSnapshotDto, String> {
     let password = zeroize::Zeroizing::new(password);
-    let (backup, digest) = local_vault::read_version(&path, &password)?;
+    let (backup, digest) = tauri::async_runtime::spawn_blocking(move || local_vault::read_version(&path, &password))
+        .await.map_err(|_| "无法读取加密备份")??;
     let mut session = state.lock_session_for_edit()?;
     versions::restore(&mut session, &backup.logins, &digest, request)?;
     Ok(session.build_snapshot())
