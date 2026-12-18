@@ -372,7 +372,7 @@ export function VaultBrowser({ items, preferences, onPreferences, audit, duplica
               </button>
               <div className="vault-tags">
                 {(Object.keys(tags) as (keyof typeof tags)[]).filter(key => tags[key].has(item.id)).map(key =>
-                  <span key={key} className="pill audit-tag">{key}</span>
+                  <span key={key} className={key === "已知泄露" ? "pill pill-rose" : "pill audit-tag"}>{key}</span>
                 )}
                 {item.hasTotp && <span className="pill pill-emerald">TOTP</span>}
                 {item.passkeyCount > 0 && <span className="pill pill-primary">Passkey</span>}

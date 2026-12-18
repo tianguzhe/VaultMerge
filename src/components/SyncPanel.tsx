@@ -325,7 +325,7 @@ export function SyncPanel({
       <div style={{ maxWidth: 620, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <Cloud size={20} color="#38bdf8" />
+            <Cloud size={20} color="var(--accent)" />
             <div>
               <div style={{ fontSize: 16, fontWeight: 600 }}>
                 连接 Bitwarden / Vaultwarden 服务器
@@ -390,14 +390,14 @@ export function SyncPanel({
                 style={{
                   padding: 14,
                   borderRadius: 10,
-                  background: "rgba(56, 189, 248, 0.08)",
-                  border: "1px solid rgba(56, 189, 248, 0.3)",
+                  background: "var(--selection)",
+                  border: "1px solid var(--selection-border)",
                   display: "flex",
                   flexDirection: "column",
                   gap: 10,
                 }}
               >
-                <div style={{ fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, color: "#7dd3fc" }}>
+                <div style={{ fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, color: "var(--accent)" }}>
                   <KeyRound size={15} />
                   需要两步验证（2FA）
                 </div>
@@ -437,7 +437,7 @@ export function SyncPanel({
         </div>
 
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ fontSize: 13.5, fontWeight: 600, color: "#6ee7b7", display: "flex", alignItems: "center", gap: 7 }}>
+          <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--accent)", display: "flex", alignItems: "center", gap: 7 }}>
             <Lock size={14} />
             端到端零信任安全保障
           </div>
@@ -491,7 +491,7 @@ export function SyncPanel({
             )}
             {connection.undecryptableSkippedCount > 0 && (
               <span
-                style={{ color: "var(--amber)" }}
+                style={{ color: "var(--warning)" }}
                 title={connection.firstDecryptError ?? undefined}
               >
                 {" "}
@@ -539,8 +539,8 @@ export function SyncPanel({
         <div
           className="card"
           style={{
-            borderColor: "rgba(245, 158, 11, 0.42)",
-            background: "rgba(245, 158, 11, 0.06)",
+            borderColor: "var(--warning)",
+            background: "var(--bg-elevated)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
@@ -549,7 +549,7 @@ export function SyncPanel({
           }}
         >
           <div style={{ flex: 1, minWidth: 260 }}>
-            <div style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 7, color: "#fcd34d" }}>
+            <div style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 7, color: "var(--warning)" }}>
               <Wrench size={15} />
               检测到云端有 {connection.missingUriChecksumCount} 条登录缺少 URI 校验（uriChecksum）
             </div>
@@ -573,7 +573,7 @@ export function SyncPanel({
         <div
           className="card"
           style={{
-            borderColor: "rgba(56, 189, 248, 0.35)",
+            borderColor: "var(--action)",
             display: "flex",
             flexDirection: "column",
             gap: trashExpanded ? 12 : 0,
@@ -608,7 +608,7 @@ export function SyncPanel({
               )}
               <div>
                 <div style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <RotateCcw size={14} color="#38bdf8" />
+                  <RotateCcw size={14} color="var(--accent)" />
                   服务器回收站可恢复条目（{connection.trashedItems.length} 条）
                   <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--text-muted)" }}>
                     {trashExpanded ? "点击收起" : "点击展开查看或逐条恢复"}
@@ -700,28 +700,28 @@ export function SyncPanel({
           style={{
             borderColor:
               lastWriteback.errors.length === 0
-                ? "rgba(16, 185, 129, 0.45)"
-                : "rgba(245, 158, 11, 0.45)",
+                ? "var(--action)"
+                : "var(--warning)",
             display: "flex",
             flexDirection: "column",
             gap: 8,
           }}
         >
           <div style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
-            <CheckCircle2 size={16} color="#10b981" />
+            <CheckCircle2 size={16} color="var(--accent)" />
             回写同步已执行：新增文件夹 {lastWriteback.foldersCreated} · 新增条目{" "}
             {lastWriteback.createdCount} · 更新条目 {lastWriteback.updatedCount} · 移入回收站{" "}
             {lastWriteback.trashedCount}
           </div>
           <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5, wordBreak: "break-all" }}>
             写前加密快照已保存至：
-            <span className="mono" style={{ color: "#7dd3fc" }}>
+            <span className="mono" style={{ color: "var(--accent)" }}>
               {" "}
               {lastWriteback.backupPath}
             </span>
           </div>
           {lastWriteback.errors.length > 0 && (
-            <div style={{ fontSize: 12, color: "#fda4af", display: "flex", flexDirection: "column", gap: 3 }}>
+            <div style={{ fontSize: 12, color: "var(--warning)", display: "flex", flexDirection: "column", gap: 3 }}>
               {lastWriteback.errors.map((err, i) => (
                 <div key={i}>• {err}</div>
               ))}
@@ -735,7 +735,7 @@ export function SyncPanel({
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
             <div style={{ fontSize: 15, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
-              <CloudUpload size={16} color="#38bdf8" />
+              <CloudUpload size={16} color="var(--accent)" />
               安全回写变更差异预览
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -759,7 +759,7 @@ export function SyncPanel({
 
           {!diffPlan.hasChanges ? (
             <div className="empty-state" style={{ padding: "32px 12px" }}>
-              <CheckCircle2 size={32} color="#10b981" />
+              <CheckCircle2 size={32} color="var(--accent)" />
               <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-primary)" }}>
                 本地工作台与云端密码库已完全一致
               </div>
@@ -841,7 +841,7 @@ export function SyncPanel({
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                    <HardDrive size={15} color="#38bdf8" />
+                    <HardDrive size={15} color="var(--accent)" />
                     <span style={{ color: "var(--text-secondary)" }}>
                       写前加密快照目录：
                       <span className="mono" style={{ color: "var(--text-primary)" }}>
@@ -883,7 +883,7 @@ export function SyncPanel({
                       checked={confirmed}
                       onChange={(e) => setConfirmed(e.target.checked)}
                     />
-                    <AlertTriangle size={14} color="#f59e0b" />
+                    <AlertTriangle size={14} color="var(--warning)" />
                     我已核对以上变更清单，同意先落盘本地快照备份再安全回写服务器
                   </label>
 
@@ -937,7 +937,7 @@ function DiffSection({
               borderRadius: 8,
               background: "var(--bg-canvas)",
               border: it.dataLossWarning
-                ? "1px solid rgba(244, 63, 94, 0.55)"
+                ? "1px solid var(--warning)"
                 : "1px solid var(--border-subtle)",
               fontSize: 12.5,
             }}
@@ -966,12 +966,12 @@ function DiffSection({
               </div>
             )}
             {it.afterSummary && (
-              <div className="mono" style={{ fontSize: 11.5, color: "#7dd3fc", lineHeight: 1.5 }}>
+              <div className="mono" style={{ fontSize: 11.5, color: "var(--accent)", lineHeight: 1.5 }}>
                 变更后：{it.afterSummary}
               </div>
             )}
             {it.dataLossWarning && (
-              <div style={{ fontSize: 12, color: "#fda4af", fontWeight: 600 }}>
+              <div style={{ fontSize: 12, color: "var(--warning)", fontWeight: 600 }}>
                 ⚠️ 数据风险警示：{it.dataLossWarning}
               </div>
             )}

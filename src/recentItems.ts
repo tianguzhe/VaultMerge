@@ -10,7 +10,8 @@ export function parseRevision(value: string | null) {
   const match = value?.match(/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$/i);
   if (!match) return null;
   const [, seconds, fraction = "", zone] = match;
-  // Date.parse can silently roll February 30 into March.
+  // Reject 24:00 and invalid calendar dates before Date.parse can roll them forward.
+  if (Number(seconds.slice(11, 13)) > 23) return null;
   const day = seconds.slice(0, 10);
   const midnight = Date.parse(day + "T00:00:00Z");
   if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== day) return null;
@@ -26,13 +27,36 @@ export function formatRevision(value: string | null) {
 
 export type DateField = "revisionDate" | "creationDate" | "passwordRevisionDate";
 
+type Revision = NonNullable<ReturnType<typeof parseRevision>>;
+
+function newestFirst(a: Revision, b: Revision) {
+  return b.timestamp - a.timestamp || b.remainder - a.remainder;
+}
+
 export function byDate(items: MaskedItemDto[], field: DateField) {
   return items
     .map((item) => ({ item, revision: parseRevision(item[field]) }))
-    .sort(({ revision: a }, { revision: b }) => {
-      if (!a || !b) return Number(!!b) - Number(!!a);
-      return b.timestamp - a.timestamp || b.remainder - a.remainder;
-    });
+    .sort(({ revision: a }, { revision: b }) =>
+      a && b ? newestFirst(a, b) : Number(!!b) - Number(!!a));
+}
+
+// Keep only the four visible rows, preserving timeline order even for equal timestamps.
+export function overviewChanges(clusters: SiteClusterDto[]) {
+  const rows: { item: MaskedItemDto; revision: Revision }[] = [];
+  for (const cluster of clusters) {
+    for (const item of cluster.items) {
+      const revision = parseRevision(item.revisionDate);
+      if (!revision) continue;
+      const index = rows.findIndex(row => newestFirst(revision, row.revision) < 0);
+      if (index < 0) {
+        if (rows.length < 4) rows.push({ item, revision });
+      } else {
+        rows.splice(index, 0, { item, revision });
+        if (rows.length > 4) rows.pop();
+      }
+    }
+  }
+  return rows;
 }
 
 export function recentItems(clusters: SiteClusterDto[], query: string) {

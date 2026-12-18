@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Dices,
   Eye,
@@ -74,6 +74,15 @@ export function ItemEditModal({
   onDelete,
   busy,
 }: ItemEditModalProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [error, setError] = useState("");
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    element.showModal();
+    return () => element.close();
+  }, [item?.id]);
+
   const [loadingSecret, setLoadingSecret] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [name, setName] = useState("");
@@ -142,9 +151,11 @@ export function ItemEditModal({
     function hide() { setShowSeed(false); setShowPassword(false); }
     const timeout = window.setTimeout(hide, 20000);
     window.addEventListener("blur", hide);
+    document.addEventListener("visibilitychange", hide);
     return () => {
       window.clearTimeout(timeout);
       window.removeEventListener("blur", hide);
+      document.removeEventListener("visibilitychange", hide);
     };
   }, [showSeed, showPassword]);
 
@@ -152,41 +163,54 @@ export function ItemEditModal({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!item || loadingSecret || loadFailed) return;
+    if (!item || busy || loadingSecret || loadFailed) return;
 
     const uris = uriList
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
 
-    await onSave(item.id, {
-      name: name.trim() || "未命名条目",
-      username: username.trim(),
-      password,
-      totp,
-      notes,
-      uris,
-      folderName: folderName.trim() || null,
-      favorite,
-      removePasskeyFingerprints: removedPasskeyFps,
-    });
+    setError("");
+    try {
+      await onSave(item.id, {
+        name: name.trim() || "未命名条目",
+        username: username.trim(),
+        password,
+        totp,
+        notes,
+        uris,
+        folderName: folderName.trim() || null,
+        favorite,
+        removePasskeyFingerprints: removedPasskeyFps,
+      });
+    } catch (err) {
+      setError(String(err));
+      return;
+    }
     onClose();
   }
 
   const nonEmptyUriCount = uriList.filter((u) => u.trim().length > 0).length;
 
   async function handleDeleteClick() {
-    if (!item) return;
+    if (!item || busy) return;
     if (!confirmDelete) {
       setConfirmDelete(true);
       return;
     }
-    await onDelete(item);
-    onClose();
+    setConfirmDelete(false);
+    setError("");
+    try {
+      await onDelete(item);
+      onClose();
+    } catch (err) {
+      setError(String(err));
+    }
   }
 
   return (
-    <div className="modal-backdrop">
-      <div className="modal-panel">
+    <dialog ref={dialog} className="modal-panel" aria-labelledby="edit-title"
+      onCancel={event => event.preventDefault()}>
+      <div className="edit-content">
         <div
           style={{
             display: "flex",
@@ -196,7 +220,7 @@ export function ItemEditModal({
           }}
         >
           <div>
-            <div style={{ fontSize: 16, fontWeight: 600 }}>编辑登录条目</div>
+            <div id="edit-title" style={{ fontSize: 16, fontWeight: 600 }}>编辑登录条目</div>
             <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
               {item.sourceLabel} · 保存后可随时撤销，改密时旧密码自动归档至历史记录
             </div>
@@ -216,7 +240,7 @@ export function ItemEditModal({
             正在从 Rust 后端按需读取条目详情...
           </div>
         ) : (
-          <form
+          <form autoComplete="off"
             onSubmit={handleSubmit}
             style={{ display: "flex", flexDirection: "column", gap: 12 }}
           >
@@ -254,7 +278,7 @@ export function ItemEditModal({
               </label>
               <div style={{ display: "flex", gap: 6 }}>
                 <input
-                  id="edit-password"
+                  id="edit-password" autoComplete="off" spellCheck={false}
                   className="input mono"
                   style={{ flex: 1 }}
                   type={showPassword ? "text" : "password"}
@@ -292,7 +316,7 @@ export function ItemEditModal({
                 TOTP 2FA 密钥或 otpauth:// URI（可选）
               </label>
               <div style={{display: "flex", gap: 8, alignItems: "center"}}>
-                <input id="edit-totp" className="input mono" autoComplete="off"
+                <input id="edit-totp" spellCheck={false} className="input mono" autoComplete="off"
                   type={showSeed ? "text" : "password"} style={{flex: 1}} value={totp}
                   onChange={(e) => setTotp(e.target.value)}
                   placeholder="Base32 密钥或 otpauth://totp/..." />
@@ -361,13 +385,8 @@ export function ItemEditModal({
                           gap: 10,
                           padding: "8px 10px",
                           borderRadius: 8,
-                          background: markedDelete
-                            ? "rgba(244, 63, 94, 0.08)"
-                            : "var(--bg-canvas)",
-                          border: markedDelete
-                            ? "1px solid rgba(244, 63, 94, 0.35)"
-                            : "1px solid var(--border-subtle)",
-                          opacity: markedDelete ? 0.65 : 1,
+                          background: markedDelete ? "var(--danger-bg)" : "var(--bg-canvas)",
+                          border: markedDelete ? "1px solid var(--danger)" : "1px solid var(--border-subtle)",
                         }}
                       >
                         <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
@@ -375,7 +394,7 @@ export function ItemEditModal({
                             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
                               #{idx + 1}
                             </span>
-                            <KeyRound size={12} color={markedDelete ? "#f43f5e" : "#10b981"} />
+                            <KeyRound size={12} color={markedDelete ? "var(--danger)" : "var(--accent)"} />
                             <span
                               className="mono truncate"
                               style={{
@@ -625,6 +644,7 @@ export function ItemEditModal({
               />
             </div>
 
+            {error && <div role="alert">{error}</div>}
             <div
               style={{
                 display: "flex",
@@ -667,7 +687,7 @@ export function ItemEditModal({
           </form>
         )}
       </div>
-    </div>
+    </dialog>
   );
 }
 

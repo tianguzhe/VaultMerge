@@ -8,7 +8,7 @@ import {
   LayoutDashboard,
   Library,
   Lock,
-  Shield,
+  KeyRound,
   ShieldAlert,
   Trash2,
   Undo2,
@@ -334,8 +334,8 @@ function Workspace({ controls, preferences, setPreferences }: {
   }, [applySnapshot, notify, runAction]);
 
   const handleDeleteItem = useCallback(
-    async (item: MaskedItemDto) => {
-      const next = await runAction(() => deleteItem(item.id));
+    async (item: MaskedItemDto, rethrow = false) => {
+      const next = await runAction(() => deleteItem(item.id), { rethrow });
       if (next === undefined) return;
       applySnapshot(next);
       notify(
@@ -476,15 +476,16 @@ function Workspace({ controls, preferences, setPreferences }: {
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-icon">
-            <Shield size={19} />
+            <KeyRound size={19} />
           </div>
           <div>
             <div className="brand-title">VaultMerge</div>
-            <div className="brand-sub">离线安全合并工作台</div>
+            <div className="brand-sub">密码管理工作台</div>
           </div>
         </div>
 
         <nav className="nav-list" inert={syncBusy}>
+          <span className="nav-group">工作区</span>
           <button
             className={`nav-item ${tab === "overview" ? "active" : ""}`}
             onClick={() => setTab("overview")}
@@ -506,6 +507,7 @@ function Workspace({ controls, preferences, setPreferences }: {
             {allLogins.length > 0 && <span className="nav-badge">{allLogins.length}</span>}
           </button>
 
+          <span className="nav-group">数据管理</span>
           <button
             className={`nav-item ${tab === "import" ? "active" : ""}`}
             onClick={() => setTab("import")}
@@ -528,18 +530,11 @@ function Workspace({ controls, preferences, setPreferences }: {
               云端同步
             </span>
             {syncConn.connected && (
-              <span
-                className="nav-badge"
-                style={{
-                  background: "rgba(16, 185, 129, 0.2)",
-                  color: "#6ee7b7",
-                }}
-              >
-                在线
-              </span>
+              <span className="nav-badge online">在线</span>
             )}
           </button>
 
+          <span className="nav-group">整理与安全</span>
           <button
             className={`nav-item ${tab === "conflicts" ? "active" : ""}`}
             onClick={() => setTab("conflicts")}
@@ -595,8 +590,8 @@ function Workspace({ controls, preferences, setPreferences }: {
           <div className="security-pill">
             <Lock size={13} />
             {syncConn.connected
-              ? "Rust 端到端加密连接"
-              : "Rust 零明文隔离 · 离线模式"}
+              ? "端到端加密连接"
+              : "本地工作区 · 离线模式"}
           </div>
           {(snapshot.sources.length > 0 || syncConn.connected) && (
             <button
@@ -638,7 +633,7 @@ function Workspace({ controls, preferences, setPreferences }: {
             )}
 
             <button
-              className="btn btn-primary btn-sm"
+              className="btn btn-sm"
               onClick={handleExport}
               disabled={
                 busy ||
@@ -670,6 +665,7 @@ function Workspace({ controls, preferences, setPreferences }: {
 
           {tab === "overview" && (
             <OverviewView
+              onEdit={setEditingItem}
               snapshot={snapshot}
               onNavigate={setTab}
               onAutoMergeAll={handleAutoMergeAll}
@@ -753,7 +749,7 @@ function Workspace({ controls, preferences, setPreferences }: {
         item={editingItem}
         onClose={() => setEditingItem(null)}
         onSave={handleSaveEditedItem}
-        onDelete={handleDeleteItem}
+        onDelete={item => handleDeleteItem(item, true)}
         busy={busy}
       />
 

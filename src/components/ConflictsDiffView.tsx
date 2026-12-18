@@ -360,7 +360,7 @@ export function ConflictsDiffView({
       {mode === "duplicates" ? (
         exactDuplicateGroups.length === 0 ? (
           <div className="card empty-state">
-            <CheckCircle2 size={36} color="#10b981" />
+            <CheckCircle2 size={36} color="var(--accent)" />
             <div
               style={{
                 fontSize: 15,
@@ -440,7 +440,7 @@ export function ConflictsDiffView({
         )
       ) : allConflictGroups.length === 0 ? (
         <div className="card empty-state">
-          <CheckCircle2 size={36} color="#10b981" />
+          <CheckCircle2 size={36} color="var(--accent)" />
           <div
             style={{
               fontSize: 15,
@@ -539,8 +539,8 @@ export function ConflictsDiffView({
                       size={16}
                       color={
                         activeConflict.conflictKind === "username_alias"
-                          ? "#38bdf8"
-                          : "#f59e0b"
+                          ? "var(--accent)"
+                          : "var(--warning)"
                       }
                     />
                     <strong style={{ fontSize: 15 }}>
@@ -705,9 +705,9 @@ export function ConflictsDiffView({
                       finalPreview.lostPasskeyCount > 0 ||
                       finalPreview.missingUserWarning ||
                       finalPreview.missingPassWarning
-                        ? "rgba(244, 63, 94, 0.55)"
-                        : "rgba(16, 185, 129, 0.48)",
-                    background: "rgba(16, 185, 129, 0.06)",
+                        ? "var(--warning)"
+                        : "var(--action)",
+                    background: "var(--selection)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 12,
@@ -729,11 +729,11 @@ export function ConflictsDiffView({
                         display: "flex",
                         alignItems: "center",
                         gap: 8,
-                        color: finalPreview.passwordsDiffer ? "#fcd34d" : "#6ee7b7",
+                        color: finalPreview.passwordsDiffer ? "var(--warning)" : "var(--accent)",
                       }}
                     >
                       {finalPreview.passwordsDiffer ? (
-                        <AlertTriangle size={16} color="#f59e0b" />
+                        <AlertTriangle size={16} color="var(--warning)" />
                       ) : (
                         <CheckCircle2 size={16} />
                       )}
@@ -757,9 +757,9 @@ export function ConflictsDiffView({
                       style={{
                         padding: "10px 12px",
                         borderRadius: 8,
-                        background: "rgba(245, 158, 11, 0.14)",
-                        border: "1px solid rgba(245, 158, 11, 0.45)",
-                        color: "#fde68a",
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--warning)",
+                        color: "var(--warning)",
                         fontSize: 12.5,
                         lineHeight: 1.55,
                         display: "flex",
@@ -769,7 +769,7 @@ export function ConflictsDiffView({
                     >
                       <AlertTriangle
                         size={16}
-                        color="#f59e0b"
+                        color="var(--warning)"
                         style={{ flexShrink: 0, marginTop: 2 }}
                       />
                       <div>
@@ -790,9 +790,9 @@ export function ConflictsDiffView({
                       style={{
                         padding: "9px 12px",
                         borderRadius: 8,
-                        background: "rgba(16, 185, 129, 0.1)",
-                        border: "1px solid rgba(16, 185, 129, 0.38)",
-                        color: "#a7f3d0",
+                        background: "var(--selection)",
+                        border: "1px solid var(--action)",
+                        color: "var(--accent)",
                         fontSize: 12.5,
                         lineHeight: 1.55,
                         display: "flex",
@@ -800,7 +800,7 @@ export function ConflictsDiffView({
                         gap: 8,
                       }}
                     >
-                      <KeyRound size={15} color="#10b981" style={{ flexShrink: 0 }} />
+                      <KeyRound size={15} color="var(--accent)" style={{ flexShrink: 0 }} />
                       <div>
                         <strong>Passkey 完全相同：</strong>
                         多条记录保存的是同一把通行密钥（同一凭证 ID），合并后将自动去重为 <strong>1 个 Passkey</strong>。
@@ -813,9 +813,9 @@ export function ConflictsDiffView({
                       style={{
                         padding: "9px 12px",
                         borderRadius: 8,
-                        background: "rgba(56, 189, 248, 0.1)",
-                        border: "1px solid rgba(56, 189, 248, 0.38)",
-                        color: "#bae6fd",
+                        background: "var(--selection)",
+                        border: "1px solid var(--action)",
+                        color: "var(--accent)",
                         fontSize: 12.5,
                         lineHeight: 1.55,
                         display: "flex",
@@ -823,7 +823,7 @@ export function ConflictsDiffView({
                         gap: 8,
                       }}
                     >
-                      <KeyRound size={15} color="#38bdf8" style={{ flexShrink: 0, marginTop: 2 }} />
+                      <KeyRound size={15} color="var(--accent)" style={{ flexShrink: 0, marginTop: 2 }} />
                       <div>
                         <strong>检测到 {finalPreview.distinctPasskeyCount} 把不同的 Passkey：</strong>
                         各条目的 Passkey 凭证 ID 不同（请核对上方卡片的 <span className="mono">rpId</span> 与创建时间）。合并默认全部保留；如果其中一把已过时，可在合并后点击条目编辑按钮单独删除旧 Passkey。
@@ -857,8 +857,8 @@ export function ConflictsDiffView({
                         style={{
                           fontSize: 13,
                           color: finalPreview.finalUsername
-                            ? "#7dd3fc"
-                            : "#fda4af",
+                            ? "var(--accent)"
+                            : "var(--warning)",
                         }}
                         title={finalPreview.finalUsername || "（无用户名）"}
                       >
@@ -910,7 +910,7 @@ export function ConflictsDiffView({
                       {finalPreview.altUsernames.length > 0 && (
                         <span>
                           • 自定义字段「备用登录名」将保留：
-                          <strong className="mono" style={{ color: "#7dd3fc" }}>
+                          <strong className="mono" style={{ color: "var(--accent)" }}>
                             {" "}
                             {finalPreview.altUsernames.join("、")}
                           </strong>
@@ -932,7 +932,7 @@ export function ConflictsDiffView({
                     <div
                       style={{
                         fontSize: 12.5,
-                        color: "#fda4af",
+                        color: "var(--warning)",
                         fontWeight: 600,
                       }}
                     >
@@ -1050,7 +1050,7 @@ function ItemCompareCard({
                 alignItems: "center",
                 gap: 5,
                 fontSize: 12,
-                color: included ? "#6ee7b7" : "var(--text-muted)",
+                color: included ? "var(--accent)" : "var(--text-muted)",
                 cursor: "pointer",
                 marginRight: 2,
               }}
@@ -1134,7 +1134,7 @@ function ItemCompareCard({
           className="mono truncate"
           style={{
             fontSize: 12.5,
-            color: item.username ? "#7dd3fc" : "var(--text-muted)",
+            color: item.username ? "var(--accent)" : "var(--text-muted)",
           }}
           title={item.username || "（无用户名）"}
         >
@@ -1215,8 +1215,8 @@ function ItemCompareCard({
                 style={{
                   padding: "6px 8px",
                   borderRadius: 6,
-                  background: "rgba(16, 185, 129, 0.07)",
-                  border: "1px solid rgba(16, 185, 129, 0.24)",
+                  background: "var(--selection)",
+                  border: "1px solid var(--selection-border)",
                   fontSize: 11.5,
                   display: "flex",
                   flexDirection: "column",
@@ -1224,7 +1224,7 @@ function ItemCompareCard({
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                  <span className="mono truncate" style={{ color: "#6ee7b7", fontWeight: 600 }} title={pk.rpId ?? ""}>
+                  <span className="mono truncate" style={{ color: "var(--accent)", fontWeight: 600 }} title={pk.rpId ?? ""}>
                     {pk.rpId || pk.rpName || "未知 rpId"}
                   </span>
                   <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", flexShrink: 0 }}>

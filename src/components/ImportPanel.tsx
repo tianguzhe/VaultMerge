@@ -146,7 +146,7 @@ export function ImportPanel({
       ) : (
         <>
           <div className={`dropzone ${dragging ? "dragging" : ""}`}>
-            <UploadCloud size={42} color={dragging ? "#38bdf8" : "#64748b"} />
+            <UploadCloud size={42} color={dragging ? "var(--accent)" : "var(--text-secondary)"} />
             <div style={{ fontSize: 16, fontWeight: 600 }}>
               拖拽密码库导出文件（或 Aegis .txt）到此处，或点击下方按钮选择
             </div>
@@ -192,11 +192,11 @@ export function ImportPanel({
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
               <div style={{ fontSize: 14.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
-                <FileUp size={16} color="#38bdf8" />
+                <FileUp size={16} color="var(--accent)" />
                 已导入数据源列表（{sources.length}）
               </div>
               <span style={{ fontSize: 12, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 5 }}>
-                <ShieldCheck size={14} color="#10b981" style={{ flexShrink: 0 }} />
+                <ShieldCheck size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
                 所有导入文件仅在本地只读解析，绝不修改原文件
               </span>
             </div>

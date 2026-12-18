@@ -253,7 +253,7 @@ export function SiteClustersView({
         <div style={{ position: "relative", flex: "1 1 240px", maxWidth: 400, minWidth: 180 }}>
           <Search
             size={14}
-            color="#64748b"
+            color="var(--text-secondary)"
             style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }}
           />
           <input
@@ -356,7 +356,7 @@ export function SiteClustersView({
 
       {(recent ?? filtered).length === 0 ? (
         <div className="card empty-state">
-          <Globe size={34} color="#64748b" />
+          <Globe size={34} color="var(--text-secondary)" />
           <div style={{ fontSize: 14.5, fontWeight: 600, color: "var(--text-primary)" }}>
             {recent ? "没有匹配的登录条目" : "没有匹配的站点聚合结果"}
           </div>
@@ -410,11 +410,11 @@ export function SiteClustersView({
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
                       {isExpanded ? (
-                        <ChevronDown size={16} color="#94a3b8" style={{ flexShrink: 0 }} />
+                        <ChevronDown size={16} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
                       ) : (
-                        <ChevronRight size={16} color="#94a3b8" style={{ flexShrink: 0 }} />
+                        <ChevronRight size={16} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
                       )}
-                      <Globe size={15} color="#38bdf8" style={{ flexShrink: 0 }} />
+                      <Globe size={15} color="var(--accent)" style={{ flexShrink: 0 }} />
                       <strong
                         className="truncate"
                         style={{ fontSize: 14.5 }}
@@ -487,7 +487,7 @@ export function SiteClustersView({
                       display: "flex",
                       flexDirection: "column",
                       gap: 10,
-                      background: "rgba(2, 6, 23, 0.25)",
+                      background: "var(--bg-elevated)",
                     }}
                   >
                     {cluster.items.map((item) => renderItem(item))}

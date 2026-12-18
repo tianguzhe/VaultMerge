@@ -102,7 +102,7 @@ export function SecretCell({
         <span
           className={`mono ${revealed ? "" : "truncate"}`}
           style={{
-            color: revealed ? "#7dd3fc" : "var(--text-primary)",
+            color: revealed ? "var(--accent)" : "var(--text-primary)",
             fontSize: 12.5,
             minWidth: 0,
             wordBreak: revealed ? "break-all" : undefined,

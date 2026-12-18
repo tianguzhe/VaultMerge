@@ -99,6 +99,11 @@ export function SecurityAuditView({
       <div className="card watchtower-banner">
         <div className="watchtower-score-box">
           <div className={`watchtower-score-ring ${scoreMeta.tier}`}>
+            <svg viewBox="0 0 84 84" aria-hidden="true" fill="none" stroke="white" strokeWidth="8">
+              <circle cx="42" cy="42" r="37" opacity=".3"/>
+              {totalLoginItems > 0 && audit.securityScore > 0 &&
+                <circle cx="42" cy="42" r="37" pathLength="100" strokeDasharray={`${audit.securityScore} 100`} strokeLinecap="round"/>}
+            </svg>
             <span style={{ fontSize: 24, fontWeight: 700, lineHeight: 1 }}>
               {totalLoginItems === 0 ? "—" : audit.securityScore}
             </span>
@@ -152,7 +157,7 @@ export function SecurityAuditView({
             <span>泄露密码</span>
             <Flame
               size={15}
-              color={audit.breachedItems.length > 0 ? "#f43f5e" : "#64748b"}
+              color={audit.breachedItems.length > 0 ? "var(--danger)" : "var(--text-secondary)"}
             />
           </div>
           <div
@@ -160,9 +165,9 @@ export function SecurityAuditView({
             style={{
               color:
                 audit.breachedItems.length > 0
-                  ? "#fb7185"
+                  ? "var(--danger)"
                   : audit.breachCheckedAt
-                  ? "#34d399"
+                  ? "var(--accent)"
                   : "var(--text-primary)",
             }}
           >
@@ -185,14 +190,14 @@ export function SecurityAuditView({
             <span>复用密码</span>
             <Copy
               size={15}
-              color={audit.reuseGroups.length > 0 ? "#f43f5e" : "#10b981"}
+              color={audit.reuseGroups.length > 0 ? "var(--warning)" : "var(--accent)"}
             />
           </div>
           <div
             className="watchtower-tile-count"
             style={{
               color:
-                audit.reusedItemCount > 0 ? "#fb7185" : "#34d399",
+                audit.reusedItemCount > 0 ? "var(--warning)" : "var(--accent)",
             }}
           >
             {audit.reusedItemCount}
@@ -210,14 +215,14 @@ export function SecurityAuditView({
             <span>弱密码</span>
             <ShieldAlert
               size={15}
-              color={audit.weakItems.length > 0 ? "#f59e0b" : "#10b981"}
+              color={audit.weakItems.length > 0 ? "var(--warning)" : "var(--accent)"}
             />
           </div>
           <div
             className="watchtower-tile-count"
             style={{
               color:
-                audit.weakItems.length > 0 ? "#fbbf24" : "#34d399",
+                audit.weakItems.length > 0 ? "var(--warning)" : "var(--accent)",
             }}
           >
             {audit.weakItems.length}
@@ -233,14 +238,14 @@ export function SecurityAuditView({
             <span>可开 2FA / Passkey</span>
             <KeyRound
               size={15}
-              color={audit.missing2faItems.length > 0 ? "#38bdf8" : "#10b981"}
+              color="var(--accent)"
             />
           </div>
           <div
             className="watchtower-tile-count"
             style={{
               color:
-                audit.missing2faItems.length > 0 ? "#7dd3fc" : "#34d399",
+                "var(--accent)",
             }}
           >
             {audit.missing2faItems.length}
@@ -260,14 +265,14 @@ export function SecurityAuditView({
             <span>不安全 HTTP</span>
             <Unlock
               size={15}
-              color={audit.unsecuredItems.length > 0 ? "#f59e0b" : "#10b981"}
+              color={audit.unsecuredItems.length > 0 ? "var(--warning)" : "var(--accent)"}
             />
           </div>
           <div
             className="watchtower-tile-count"
             style={{
               color:
-                audit.unsecuredItems.length > 0 ? "#fbbf24" : "#34d399",
+                audit.unsecuredItems.length > 0 ? "var(--warning)" : "var(--accent)",
             }}
           >
             {audit.unsecuredItems.length}
@@ -289,14 +294,14 @@ export function SecurityAuditView({
               justifyContent: "space-between",
               gap: 14,
               flexWrap: "wrap",
-              borderColor: "rgba(16, 185, 129, 0.28)",
-              background: "rgba(16, 185, 129, 0.05)",
+              borderColor: "var(--selection-border)",
+              background: "var(--selection)",
             }}
           >
             <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
-              <Lock size={16} color="#10b981" style={{ flexShrink: 0, marginTop: 2 }} />
+              <Lock size={16} color="var(--accent)" style={{ flexShrink: 0, marginTop: 2 }} />
               <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
-                <strong style={{ color: "#6ee7b7" }}>
+                <strong style={{ color: "var(--accent)" }}>
                   与 1Password Watchtower 同款的 HIBP k-Anonymity 零知识匿名协议：
                 </strong>
                 Rust 后端仅向 <span className="mono">api.pwnedpasswords.com</span> 发送密码 SHA-1 的<strong>前 5 位前缀</strong>并开启{" "}
@@ -320,11 +325,11 @@ export function SecurityAuditView({
                 justifyContent: "space-between",
                 gap: 12,
                 flexWrap: "wrap",
-                borderColor: "rgba(245, 158, 11, 0.35)",
-                background: "rgba(245, 158, 11, 0.08)",
+                borderColor: "var(--border-subtle)",
+                background: "var(--bg-elevated)",
               }}
             >
-              <div style={{ fontSize: 12.5, color: "#fde68a", lineHeight: 1.55 }}>
+              <div style={{ fontSize: 12.5, color: "var(--warning)", lineHeight: 1.55 }}>
                 检测到有 <strong>{audit.uncheckedPasswordCount}</strong> 条新增或刚修改过的密码尚未经过 HIBP 泄露校验，建议重新扫描以获得最新结果。
               </div>
               <button
@@ -340,7 +345,7 @@ export function SecurityAuditView({
 
           {!audit.breachCheckedAt ? (
             <div className="card empty-state">
-              <Radar size={38} color="#38bdf8" />
+              <Radar size={38} color="var(--accent)" />
               <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)" }}>
                 尚未执行数据泄露检测
               </div>
@@ -358,7 +363,7 @@ export function SecurityAuditView({
             </div>
           ) : audit.breachedItems.length === 0 ? (
             <div className="card empty-state">
-              <CheckCircle2 size={38} color="#10b981" />
+              <CheckCircle2 size={38} color="var(--accent)" />
               <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)" }}>
                 恭喜！未检测到任何已泄露密码
               </div>
@@ -372,11 +377,11 @@ export function SecurityAuditView({
                 <div
                   key={entry.item.id}
                   className="card audit-weak-row"
-                  style={{ borderColor: "rgba(244, 63, 94, 0.35)" }}
+                  style={{ borderColor: "var(--border-subtle)" }}
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <Flame size={15} color="#f43f5e" style={{ flexShrink: 0 }} />
+                      <Flame size={15} color="var(--danger)" style={{ flexShrink: 0 }} />
                       <strong
                         className="truncate"
                         style={{ fontSize: 14 }}
@@ -432,7 +437,7 @@ export function SecurityAuditView({
       {tab === "reuse" &&
         (audit.reuseGroups.length === 0 ? (
           <div className="card empty-state">
-            <CheckCircle2 size={36} color="#10b981" />
+            <CheckCircle2 size={36} color="var(--accent)" />
             <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)" }}>
               未发现跨站复用密码
             </div>
@@ -446,7 +451,7 @@ export function SecurityAuditView({
               <div key={group.reuseGroupId} className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <Copy size={15} color="#f43f5e" />
+                    <Copy size={15} color="var(--warning)" />
                     <span className="pill pill-rose">
                       复用 {group.items.length} 次 · 涉及 {group.siteCount} 个站点
                     </span>
@@ -511,7 +516,7 @@ export function SecurityAuditView({
       {tab === "weak" &&
         (audit.weakItems.length === 0 ? (
           <div className="card empty-state">
-            <CheckCircle2 size={36} color="#10b981" />
+            <CheckCircle2 size={36} color="var(--accent)" />
             <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)" }}>
               未发现弱密码条目
             </div>
@@ -526,9 +531,9 @@ export function SecurityAuditView({
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     {weak.score <= 1 ? (
-                      <AlertOctagon size={15} color="#f43f5e" style={{ flexShrink: 0 }} />
+                      <AlertOctagon size={15} color="var(--warning)" style={{ flexShrink: 0 }} />
                     ) : (
-                      <ShieldAlert size={15} color="#f59e0b" style={{ flexShrink: 0 }} />
+                      <ShieldAlert size={15} color="var(--warning)" style={{ flexShrink: 0 }} />
                     )}
                     <strong className="truncate" style={{ fontSize: 14 }} title={weak.item.siteDisplay}>
                       {weak.item.siteDisplay}
@@ -546,7 +551,7 @@ export function SecurityAuditView({
                     {weak.item.username || "（无用户名）"} · {weak.item.name}
                   </div>
                   {weak.warning && (
-                    <div style={{ fontSize: 12, color: "#fda4af", lineHeight: 1.45 }}>
+                    <div style={{ fontSize: 12, color: "var(--warning)", lineHeight: 1.45 }}>
                       风险提示：{weak.warning}
                     </div>
                   )}
@@ -580,7 +585,7 @@ export function SecurityAuditView({
       {tab === "missing2fa" &&
         (audit.missing2faItems.length === 0 ? (
           <div className="card empty-state">
-            <CheckCircle2 size={36} color="#10b981" />
+            <CheckCircle2 size={36} color="var(--accent)" />
             <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)" }}>
               已知支持 2FA 的常用网站均已开启保护
             </div>
@@ -596,8 +601,8 @@ export function SecurityAuditView({
                 fontSize: 12.5,
                 color: "var(--text-secondary)",
                 lineHeight: 1.6,
-                borderColor: "rgba(56, 189, 248, 0.25)",
-                background: "rgba(56, 189, 248, 0.05)",
+                borderColor: "var(--selection-border)",
+                background: "var(--selection)",
               }}
             >
               以下账号所在站点官方支持<strong>二次验证 (TOTP / 2FA)</strong>或<strong>无密码通行密钥 (Passkey)</strong>，但当前条目尚未保存任何 2FA 密钥或 Passkey。前往对应网站安全设置开启后，可把 TOTP 密钥填回条目中。
@@ -607,7 +612,7 @@ export function SecurityAuditView({
               <div key={entry.item.id} className="card audit-weak-row">
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <KeyRound size={15} color="#38bdf8" style={{ flexShrink: 0 }} />
+                    <KeyRound size={15} color="var(--accent)" style={{ flexShrink: 0 }} />
                     <strong className="truncate" style={{ fontSize: 14 }} title={entry.item.siteDisplay}>
                       {entry.item.siteDisplay}
                     </strong>
@@ -651,7 +656,7 @@ export function SecurityAuditView({
       {tab === "http" &&
         (audit.unsecuredItems.length === 0 ? (
           <div className="card empty-state">
-            <CheckCircle2 size={36} color="#10b981" />
+            <CheckCircle2 size={36} color="var(--accent)" />
             <div style={{ fontSize: 15, fontWeight: 600, color: "var(--text-primary)" }}>
               未发现公网明文 HTTP 登录网址
             </div>
@@ -672,8 +677,8 @@ export function SecurityAuditView({
                 fontSize: 12.5,
                 color: "var(--text-secondary)",
                 lineHeight: 1.6,
-                borderColor: "rgba(245, 158, 11, 0.28)",
-                background: "rgba(245, 158, 11, 0.05)",
+                borderColor: "var(--border-subtle)",
+                background: "var(--bg-elevated)",
               }}
             >
               <div style={{ flex: 1, minWidth: 240 }}>
@@ -695,7 +700,7 @@ export function SecurityAuditView({
               <div key={entry.item.id} className="card audit-http-row">
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <Unlock size={15} color="#f59e0b" style={{ flexShrink: 0 }} />
+                    <Unlock size={15} color="var(--warning)" style={{ flexShrink: 0 }} />
                     <strong className="truncate" style={{ fontSize: 14 }} title={entry.item.siteDisplay}>
                       {entry.item.siteDisplay}
                     </strong>
@@ -715,7 +720,7 @@ export function SecurityAuditView({
                       <div
                         key={uri}
                         className="mono truncate"
-                        style={{ fontSize: 11.5, color: "#fcd34d" }}
+                        style={{ fontSize: 11.5, color: "var(--warning)" }}
                         title={uri}
                       >
                         {uri}

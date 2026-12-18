@@ -26,6 +26,7 @@ Cargo.lock
 !tsconfig.json
 !tsconfig.node.json
 !src-tauri/tauri.conf.json
+!src-tauri/tauri.windows.conf.json
 !src-tauri/capabilities/*.json
 *.csv
 *.1pux

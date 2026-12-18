@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { recentItems, formatRevision } from "../src/recentItems.ts";
+import { byDate, overviewChanges, recentItems, formatRevision } from "../src/recentItems.ts";
 
 const clusters = [
   { items: [
@@ -36,4 +36,23 @@ test("display uses the same local time across zone offsets", () => {
   assert.equal(formatRevision("2026-02-30T00:00:00Z"), "修改时间未知");
   assert.equal(formatRevision(null), "修改时间未知");
   assert.equal(formatRevision("bad"), "修改时间未知");
+});
+
+test("overview excludes invalid times and keeps stable ordering at the fourth row", () => {
+  const tie = "2026-05-03T08:00:00Z";
+  const groups = [...clusters, { items: [
+    { name: "tie", revisionDate: tie },
+    { name: "later tie", revisionDate: tie },
+    { name: "invalid midnight", revisionDate: "2026-05-03T24:00:00Z" },
+  ] }];
+  assert.deepEqual(overviewChanges(groups).map(r => r.item.name), ["latest", "close", "middle", "tie"]);
+  assert.deepEqual(overviewChanges([{ items: [{ revisionDate: null }, { revisionDate: "bad" }] }]), []);
+});
+
+test("overview matches the vault timeline across a large set and offset changes", () => {
+  const items = Array.from({ length: 10000 }, (_, id) => ({
+    id, revisionDate: new Date(1700000000000 + id * 1000).toISOString(),
+  }));
+  items.push({ id: "last", revisionDate: "2026-05-03T10:00:00+02:00" });
+  assert.deepEqual(overviewChanges([{ items }]), byDate(items, "revisionDate").slice(0, 4));
 });

@@ -36,6 +36,8 @@
 
 ### 6. 密码库时间线与组合搜索
 
+- 概览按修改时间显示最近 4 条有有效时间的登录记录。列表显示名称、用户名和本地时间，点击单条打开编辑窗口，点击「查看全部」进入密码库。
+
 - 在「概览」或「密码库」按 `⌘K`（Windows / Linux 使用 `Ctrl+K`）聚焦搜索。多个关键词用空格分隔，例如 `工作 example.org`。搜索覆盖登录条目的名称、用户名、站点、网址、文件夹和来源。
 - 默认按最近修改排列，也可以按创建时间或密码修改时间查看。使用本地日期分组，缺失时间的记录放在末尾。最近改密只使用 `login.passwordRevisionDate`，普通编辑不会被当作改密。
 - 在「最近修改」「最近新增」「最近改密」旁打开「全部日期」，可选今天、昨天、近 7 天、近 30 天、时间未知或自定义日期。日期跟随当前时间线，按本地日历计算，近 7 天含今天及之前 6 天。自定义日期包含首尾两天，开始与结束相同可查单日，应用前可看匹配数。
@@ -93,6 +95,8 @@
 
 ## 本地开发
 
+桌面界面采用深蓝与灰白配色，公共样式变量见 `src/styles/vault.tokens.css`。`DESIGN.md` 保留早期 Moss Chorus 设计参考。
+
 ```bash
 # 安装前端依赖
 npm install
@@ -113,3 +117,14 @@ cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
 # 打包发布（macOS .dmg / .app）
 npm run tauri build
 ```
+
+### Windows x64 安装包
+
+仓库包含 Windows 图标和简体中文、英文 NSIS 配置。使用 Windows 上的 MSVC 工具链构建时运行以下命令。
+
+```bash
+rustup target add x86_64-pc-windows-msvc
+npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis
+```
+
+在已安装 LLVM、cargo-xwin、NSIS 和对应 Rust 目标的 macOS 上，可以在 `build` 后加 `--runner cargo-xwin` 交叉编译。确保 LLVM 工具位于 PATH。安装包位于 `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`。未安装 WebView2 的系统需要联网下载运行时。分发前请在 Windows 上验证安装和启动，并按需签名。

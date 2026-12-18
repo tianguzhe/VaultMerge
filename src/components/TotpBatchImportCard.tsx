@@ -305,10 +305,10 @@ export function TotpBatchImportCard({
             display: "flex",
             alignItems: "center",
             gap: 10,
-            borderColor: "rgba(245, 158, 11, 0.35)",
-            background: "rgba(245, 158, 11, 0.08)",
+            borderColor: "var(--border-subtle)",
+            background: "var(--bg-elevated)",
             fontSize: 12.5,
-            color: "#fde68a",
+            color: "var(--warning)",
             lineHeight: 1.55,
           }}
         >
@@ -332,7 +332,7 @@ export function TotpBatchImportCard({
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <div style={{ fontSize: 15, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
-              <KeyRound size={16} color="#38bdf8" />
+              <KeyRound size={16} color="var(--accent)" />
               Aegis / <span className="mono">otpauth://totp</span> 批量补齐 2FA
             </div>
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
@@ -361,7 +361,7 @@ export function TotpBatchImportCard({
         </div>
 
         <div style={{ fontSize: 12, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 6 }}>
-          <ShieldCheck size={14} color="#10b981" style={{ flexShrink: 0 }} />
+          <ShieldCheck size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
           通过文件选择器读取时，路径直通 Rust 后端解析，完整 TOTP 密钥全程不进入前端 WebView；已有不同 2FA 绝不静默覆盖。
         </div>
 
@@ -510,7 +510,7 @@ export function TotpBatchImportCard({
                       border:
                         choice.action === "skip"
                           ? "1px solid var(--border-subtle)"
-                          : "1px solid rgba(56, 189, 248, 0.3)",
+                          : "1px solid var(--selection-border)",
                     }}
                   >
                     {/* Left: Aegis TOTP info */}
@@ -613,7 +613,7 @@ export function TotpBatchImportCard({
                               style={{
                                 flex: 1,
                                 fontSize: 12,
-                                color: "#7dd3fc",
+                                color: "var(--accent)",
                                 display: "flex",
                                 alignItems: "center",
                                 gap: 5,
@@ -625,7 +625,7 @@ export function TotpBatchImportCard({
                               {selectedTarget.username || "无用户名"} ({selectedTarget.name})
                             </div>
                           ) : (
-                            <span style={{ fontSize: 12, color: "#fcd34d" }}>
+                            <span style={{ fontSize: 12, color: "var(--warning)" }}>
                               未选定目标条目，请点击上方「全库选择条目」或改选「新建 / 跳过」
                             </span>
                           )}
@@ -652,7 +652,7 @@ export function TotpBatchImportCard({
           >
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
               本次将执行：
-              <strong style={{ color: "#6ee7b7" }}> 补齐 {plannedSummary.attach}</strong>
+              <strong style={{ color: "var(--accent)" }}> 补齐 {plannedSummary.attach}</strong>
               {plannedSummary.backup > 0 && ` · 备用 2FA ${plannedSummary.backup}`}
               {plannedSummary.overwrite > 0 && ` · 归档替换 ${plannedSummary.overwrite}`}
               {plannedSummary.create > 0 && ` · 新建 ${plannedSummary.create}`}
