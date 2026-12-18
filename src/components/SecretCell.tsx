@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Copy, Eye, EyeOff, KeyRound, ShieldCheck } from "lucide-react";
-import { copyItemSecret, revealItemSecret } from "../api";
+import { copyItemSecret, revealItemSecret, copyTotpCode, showTotpCode, type TotpCode } from "../api";
 import type { MaskedItemDto, RevealedSecretDto } from "../types";
 
 interface SecretCellProps {
@@ -17,45 +17,74 @@ export function SecretCell({
   const [revealed, setRevealed] = useState<RevealedSecretDto | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // Auto-hide revealed secret from WebView memory after 20 seconds
-  useEffect(() => {
-    if (!revealed) return;
-    const timer = window.setTimeout(() => {
-      setRevealed(null);
-    }, 20000);
-    return () => window.clearTimeout(timer);
-  }, [revealed]);
+  const [code, setCode] = useState<TotpCode | null>(null);
+  const [remaining, setRemaining] = useState(0);
+  const generation = useRef(0);
 
-  // Reset if item changes
-  useEffect(() => {
+  function hide() {
+    generation.current++;
     setRevealed(null);
-  }, [item.id]);
+    setCode(null);
+    setLoading(false);
+  }
 
-  async function handleToggleReveal() {
-    if (revealed) {
-      setRevealed(null);
-      return;
-    }
+  useEffect(() => {
+    hide();
+    return () => { generation.current++; };
+  }, [item]);
+
+  useEffect(() => {
+    if (!revealed && !code && !loading) return;
+    window.addEventListener("blur", hide);
+    document.addEventListener("visibilitychange", hide);
+    const timeout = window.setTimeout(hide, 20000);
+    return () => {
+      window.clearTimeout(timeout);
+      window.removeEventListener("blur", hide);
+      document.removeEventListener("visibilitychange", hide);
+    };
+  }, [revealed, code, loading]);
+
+  useEffect(() => {
+    if (!code) return;
+    const timer = window.setInterval(() => {
+      const seconds = code.expiresAt - Math.floor(Date.now() / 1000);
+      if (seconds <= 0) hide();
+      else setRemaining(seconds);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [code]);
+
+  async function toggle(kind: "password" | "code") {
+    hide();
+    if (kind === "password" ? revealed : code) return;
+    const request = generation.current;
     setLoading(true);
     try {
-      const secret = await revealItemSecret(item.id);
-      setRevealed(secret);
+      if (kind === "code") {
+        const next = await showTotpCode(item.id);
+        if (generation.current !== request) return;
+        const seconds = next.expiresAt - Math.floor(Date.now() / 1000);
+        if (seconds <= 0) return onNotify("验证码已过期，请重新查看", "info");
+        setRemaining(seconds);
+        setCode(next);
+      } else {
+        const secret = await revealItemSecret(item.id);
+        if (generation.current === request) setRevealed(secret);
+      }
     } catch (e) {
-      onNotify(`读取条目失败: ${String(e)}`, "error");
+      if (generation.current === request) onNotify(`读取失败：${String(e)}`, "error");
     } finally {
-      setLoading(false);
+      if (generation.current === request) setLoading(false);
     }
   }
 
-  async function handleCopy(field: "password" | "totp") {
+  async function handleCopy(otp?: TotpCode) {
     try {
-      const secs = await copyItemSecret(item.id, field);
-      onNotify(
-        `已由 Rust 后端直接复制${field === "password" ? "密码" : " TOTP"}至剪贴板，${secs} 秒后将自动校验清空`,
-        "success"
-      );
+      const seconds = otp ? await copyTotpCode(item.id, otp.expiresAt) : await copyItemSecret(item.id, "password");
+      onNotify(`已复制${otp ? "动态验证码" : "密码"}，${seconds} 秒后校验清空剪贴板`, "success");
     } catch (e) {
-      onNotify(`复制失败: ${String(e)}`, "error");
+      onNotify(`复制失败：${String(e)}`, "error");
     }
   }
 
@@ -86,10 +115,10 @@ export function SecretCell({
         </span>
 
         <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-          {(item.hasPassword || item.hasNotes || item.hasTotp) && (
+          {(item.hasPassword || (showNotesWhenRevealed && item.hasNotes)) && (
             <button
               className="btn btn-icon"
-              onClick={handleToggleReveal}
+              onClick={() => toggle("password")}
               disabled={loading}
               title={revealed ? "立即隐藏（20秒自动隐藏）" : "按需临时查看明文"}
             >
@@ -99,7 +128,7 @@ export function SecretCell({
           {item.hasPassword && (
             <button
               className="btn btn-icon"
-              onClick={() => handleCopy("password")}
+              onClick={() => handleCopy()}
               title="Rust 侧直接复制密码（30秒后校验清空）"
             >
               <Copy size={13} />
@@ -108,8 +137,8 @@ export function SecretCell({
           {item.hasTotp && (
             <button
               className="btn btn-icon"
-              onClick={() => handleCopy("totp")}
-              title="Rust 侧直接复制 TOTP 密钥（30秒后校验清空）"
+              onClick={() => toggle("code")} disabled={loading}
+              aria-expanded={!!code} title={code ? "隐藏验证码" : "查看动态验证码"}
             >
               <ShieldCheck size={13} />
             </button>
@@ -133,17 +162,12 @@ export function SecretCell({
         </div>
       )}
 
-      {revealed && revealed.totp && (
-        <div
-          className="secret-box mono"
-          style={{ fontSize: 11.5, color: "#6ee7b7" }}
-        >
-          <div className="field-label" style={{ marginBottom: 3 }}>
-            TOTP 配置
-          </div>
-          {revealed.totp}
-        </div>
-      )}
+      {code && <div className="totp-code">
+        <strong className="mono">{code.value}</strong>
+        <span>{remaining} 秒</span>
+        <button className="btn btn-icon" title="复制动态验证码" disabled={remaining < 2}
+          onClick={() => handleCopy(code)}><Copy size={13} /></button>
+      </div>}
     </div>
   );
 }

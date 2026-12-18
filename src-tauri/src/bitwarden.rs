@@ -3,7 +3,6 @@ use crate::crypto::{
     encrypt_string, stretch_master_key, KdfParams, SymmetricKey,
 };
 use crate::dedup::VaultSession;
-use crate::export::write_bitwarden_export_file;
 use crate::models::{
     CustomField, FolderRecord, ImportSource, LoginUri, NonLoginItem, PasskeyCredential,
     PasswordHistoryEntry, SecretString, SourceKind, VaultLoginItem,
@@ -51,6 +50,7 @@ pub struct SyncConnectionStatusDto {
     pub email: String,
     pub last_synced_at: Option<String>,
     pub pulled_login_count: usize,
+    pub pull_activity: Option<PullActivity>,
     pub org_skipped_count: usize,
     /// Personal ciphers left out of the last pull because a field failed to decrypt. They are
     /// excluded from the baseline, so writeback never updates or trashes them.
@@ -101,6 +101,7 @@ pub struct SyncDiffPlanDto {
     pub unchanged_count: usize,
     pub org_skipped_count: usize,
     pub has_changes: bool,
+    pub pending_local_changes: usize,
     /// Server ciphers referenced by more than one local item. Writeback is refused while any
     /// exist: each copy would PUT over the other, so one copy's data would silently be lost.
     pub duplicate_server_refs: Vec<DuplicateServerRefDto>,
@@ -169,7 +170,7 @@ fn login_summary_line(item: &VaultLoginItem) -> String {
 }
 
 /// Warns when an update would drop data that exists on the server.
-fn login_loss_warning(before: &VaultLoginItem, after: &VaultLoginItem) -> Option<String> {
+pub(crate) fn login_loss_warning(before: &VaultLoginItem, after: &VaultLoginItem) -> Option<String> {
     let mut lost = Vec::new();
     let (before_keys, after_keys) = (passkey_ids(before), passkey_ids(after));
     if after_keys.len() < before_keys.len() {
@@ -199,7 +200,7 @@ fn login_loss_warning(before: &VaultLoginItem, after: &VaultLoginItem) -> Option
 /// An empty result means "unchanged": this is the single source of truth for change detection,
 /// so only fields that are written back to the server are compared (local-only metadata such as
 /// `id`, `source_id` or `site_key` is ignored). Empty and missing TOTP/notes are equivalent.
-fn login_sync_changes(before: &VaultLoginItem, after: &VaultLoginItem) -> Vec<String> {
+pub(crate) fn login_sync_changes(before: &VaultLoginItem, after: &VaultLoginItem) -> Vec<String> {
     let mut diffs = Vec::new();
     if before.name != after.name {
         diffs.push("修改名称".to_string());
@@ -233,10 +234,7 @@ fn login_sync_changes(before: &VaultLoginItem, after: &VaultLoginItem) -> Vec<St
     if before.favorite != after.favorite {
         diffs.push("更新收藏状态".to_string());
     }
-    let uri_list = |item: &VaultLoginItem| -> Vec<String> {
-        item.uris.iter().map(|u| u.uri.clone()).collect()
-    };
-    if uri_list(before) != uri_list(after) {
+    if before.uris.iter().map(|u| &u.uri).ne(after.uris.iter().map(|u| &u.uri)) {
         if after.uris.len() > before.uris.len() {
             diffs.push(format!(
                 "新增 {} 个 URI",
@@ -245,6 +243,10 @@ fn login_sync_changes(before: &VaultLoginItem, after: &VaultLoginItem) -> Vec<St
         } else {
             diffs.push("更新 URI 列表".to_string());
         }
+    } else if before.uris.iter().zip(&after.uris).any(|(a, b)| {
+        a.match_type.as_ref().unwrap_or(&Value::Null) != b.match_type.as_ref().unwrap_or(&Value::Null)
+    }) {
+        diffs.push("更新网址匹配规则".into());
     }
     if passkey_ids(before) != passkey_ids(after) {
         diffs.push(format!(
@@ -260,8 +262,102 @@ fn login_sync_changes(before: &VaultLoginItem, after: &VaultLoginItem) -> Vec<St
         diffs.push(format!("归档 {} 条历史密码", after_hist - before_hist));
     } else if after_hist < before_hist {
         diffs.push(format!("移除 {} 条历史密码", before_hist - after_hist));
+    } else if before.password_history.iter().zip(&after.password_history).any(|(a, b)| {
+        a.last_used_date != b.last_used_date || a.password.as_str() != b.password.as_str()
+    }) {
+        diffs.push("更新密码历史".into());
     }
     diffs
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullActivity {
+    pub pulled_at: String,
+    pub incomplete: bool,
+    pub entries: Vec<PullChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullChange {
+    pub kind: String,
+    pub name: String,
+    pub username: String,
+    pub site: String,
+    pub changes: Vec<String>,
+    pub warning: Option<String>,
+}
+
+impl PullChange {
+    fn new(kind: &str, login: &VaultLoginItem) -> Self {
+        Self {
+            kind: kind.into(),
+            name: login.name.clone(),
+            username: login.username.clone(),
+            site: login.site_display.clone(),
+            changes: Vec::new(),
+            warning: None,
+        }
+    }
+}
+
+// Compare successful pulls, including changes made by this client. The writeback
+// baseline advances independently and must not be used for this comparison.
+fn compare_pulls(
+    conn: &BitwardenConnection,
+    current: &HashMap<String, ServerCipherBaseline>,
+    trash: &[TrashedCipherDto],
+    skipped: usize,
+    now: &str,
+) -> Option<PullActivity> {
+    conn.source_id.as_ref()?;
+    let mut entries = Vec::new();
+    let mut previous: HashMap<_, _> = conn.pre_sync_logins.iter()
+        .filter_map(|login| Some((login.original_id.as_deref()?, login)))
+        .collect();
+    let old_trash: HashSet<_> = conn.trashed_items.iter().map(|t| t.server_id.as_str()).collect();
+    for (id, cipher) in current {
+        let login = &cipher.login;
+        if let Some(old) = previous.remove(id.as_str()) {
+            let mut row = PullChange::new("updated", login);
+            row.changes = login_sync_changes(old, login);
+            if row.changes.is_empty() {
+                continue;
+            }
+            row.warning = login_loss_warning(old, login);
+            if old.site_key != login.site_key {
+                let warning = format!("主站点变化：{} → {}", old.site_display, login.site_display);
+                row.warning = Some(match row.warning {
+                    Some(other) => format!("{other}；{warning}"),
+                    None => warning,
+                });
+            }
+            entries.push(row);
+        } else if old_trash.contains(id.as_str()) {
+            entries.push(PullChange::new("restored", login));
+        } else if conn.undecryptable_skipped_count == 0 {
+            entries.push(PullChange::new("added", login));
+        }
+    }
+    let trash_ids: HashSet<_> = trash.iter().map(|t| t.server_id.as_str()).collect();
+    for (id, old) in previous {
+        if trash_ids.contains(id) {
+            entries.push(PullChange::new("trashed", old));
+        } else if skipped == 0 {
+            entries.push(PullChange::new("missing", old));
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.warning.is_some().cmp(&a.warning.is_some())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.username.cmp(&b.username))
+    });
+    Some(PullActivity {
+        pulled_at: now.to_owned(),
+        incomplete: skipped > 0 || conn.undecryptable_skipped_count > 0,
+        entries,
+    })
 }
 
 #[derive(Clone)]
@@ -289,6 +385,7 @@ pub struct BitwardenConnection {
     pub server_folders_by_name: HashMap<String, String>,
     pub baseline_ciphers: HashMap<String, ServerCipherBaseline>,
     pub pre_sync_folders: Vec<FolderRecord>,
+    pub pull_activity: Option<PullActivity>,
     pub pre_sync_logins: Vec<VaultLoginItem>,
     pub pre_sync_non_logins: Vec<NonLoginItem>,
     pub org_skipped_count: usize,
@@ -310,6 +407,7 @@ impl BitwardenConnection {
             email: self.email.clone(),
             last_synced_at: self.last_synced_at.clone(),
             pulled_login_count: self.baseline_ciphers.len(),
+            pull_activity: self.pull_activity.clone(),
             org_skipped_count: self.org_skipped_count,
             undecryptable_skipped_count: self.undecryptable_skipped_count,
             first_decrypt_error: self.first_decrypt_error.clone(),
@@ -326,6 +424,7 @@ pub fn disconnected_status() -> SyncConnectionStatusDto {
         email: String::new(),
         last_synced_at: None,
         pulled_login_count: 0,
+        pull_activity: None,
         org_skipped_count: 0,
         undecryptable_skipped_count: 0,
         first_decrypt_error: None,
@@ -589,6 +688,7 @@ pub async fn authenticate(
             server_folders_by_name: HashMap::new(),
             baseline_ciphers: HashMap::new(),
             pre_sync_folders: Vec::new(),
+            pull_activity: None,
             pre_sync_logins: Vec::new(),
             pre_sync_non_logins: Vec::new(),
             org_skipped_count: 0,
@@ -781,6 +881,9 @@ pub fn parse_sync_response_json(
     root_obj: &Map<String, Value>,
     source_id: String,
 ) -> Result<ParsedVaultFile, String> {
+    if get_json_ci(root_obj, "ciphers").and_then(Value::as_array).is_none() {
+        return Err("同步响应缺少有效的 ciphers 列表，已保留上次拉取的数据".into());
+    }
     // Capture authoritative user UUID from profile.id for Vaultwarden 1.37+ `encryptedFor`
     if let Some(profile_id) = get_json_ci(root_obj, "profile")
         .and_then(Value::as_object)
@@ -1275,6 +1378,7 @@ pub fn parse_sync_response_json(
         .and_then(|u| u.host_str().map(ToString::to_string))
         .unwrap_or_else(|| conn.server_url.clone());
 
+    conn.pull_activity = compare_pulls(conn, &baseline_ciphers, &trashed_items, decrypt_error_count, &now);
     conn.last_synced_at = Some(now.clone());
     conn.source_id = Some(source_id.clone());
     conn.server_folders_by_name = folder_id_by_name;
@@ -1373,6 +1477,7 @@ fn decrypt_non_login_json(
 /// Computes an exact preview diff between the current deduplicated `VaultSession` and
 /// the pulled personal server baseline (Creates / Updates / Soft-Deletes to Trash).
 pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> SyncDiffPlanDto {
+    let mut cloud_creates = 0;
     let mut folders_to_create_set: BTreeSet<String> = BTreeSet::new();
     let mut creates = Vec::new();
     let mut updates = Vec::new();
@@ -1389,7 +1494,6 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
         if let Some(fname) = login
             .folder_name
             .as_deref()
-            .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             if !conn.server_folders_by_name.contains_key(fname) {
@@ -1426,6 +1530,9 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
         }
 
         let from_this_account = login.source_id.as_str() == conn.source_id.as_deref().unwrap_or("");
+        if from_this_account {
+            cloud_creates += 1;
+        }
         let create_label = if from_this_account && login.original_id.is_some() {
             "云端已不存在此条目（可能已在其他设备删除），回写将重新创建"
         } else {
@@ -1512,13 +1619,14 @@ pub fn compute_sync_diff(conn: &BitwardenConnection, session: &VaultSession) -> 
     SyncDiffPlanDto {
         server_url: conn.server_url.clone(),
         email: conn.email.clone(),
+        pending_local_changes: updates.len() + trashes.len() + cloud_creates,
         folders_to_create,
         creates,
         updates,
         trashes,
         unchanged_count,
         org_skipped_count: conn.org_skipped_count,
-        has_changes,
+        has_changes: has_changes || !duplicate_server_refs.is_empty(),
         duplicate_server_refs,
     }
 }
@@ -1574,24 +1682,16 @@ pub async fn restore_trashed_ciphers(
 }
 
 const PRESYNC_BACKUP_PREFIX: &str = "vaultmerge-presync-backup-";
-/// Each backup is a full plaintext vault, so old ones must not pile up on disk forever.
+/// Retention applies only to managed encrypted snapshots within this account's directory.
 pub const PRESYNC_BACKUP_KEEP: usize = 10;
 
-/// Exact match for names we generate: `vaultmerge-presync-backup-YYYYMMDD-HHMMSS.json`.
-/// Pruning relies on this to never touch user files that merely look similar.
 fn is_presync_backup_name(name: &str) -> bool {
-    let Some(ts) = name
-        .strip_prefix(PRESYNC_BACKUP_PREFIX)
-        .and_then(|rest| rest.strip_suffix(".json"))
-    else {
-        return false;
-    };
-    let b = ts.as_bytes();
-    b.len() == 15
-        && b[8] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 8 || c.is_ascii_digit())
+    let Some(stem) = name.strip_prefix(PRESYNC_BACKUP_PREFIX)
+        .and_then(|s| s.strip_suffix(".vmvault")) else { return false };
+    let Some((ts, uuid)) = stem.rsplit_once('-') else { return false };
+    ts.len() == 24 && ts.as_bytes()[8] == b'-'
+        && ts.bytes().enumerate().all(|(i, b)| i == 8 || b.is_ascii_digit())
+        && uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Deletes the oldest pre-sync backups in `dir`, keeping `keep` in total. `protect` (the backup
@@ -1633,25 +1733,61 @@ fn prune_presync_backups(dir: &Path, keep: usize, protect: &Path) -> Result<usiz
     }
 }
 
-/// Writes a mandatory 0600-permission pre-sync snapshot of the original pulled server vault
-/// to disk before any server mutation is attempted.
+fn server_login(item: &VaultLoginItem, folder_id: Option<String>) -> VaultLoginItem {
+    let mut login = item.clone();
+    login.folder_id = folder_id;
+    login
+}
+
+// Never silently turn a failed folder creation into a move to the root.
+// Keep the original server ID for untouched folders, including duplicate names.
+fn write_folder_id(
+    conn: &BitwardenConnection,
+    item: &VaultLoginItem,
+    server_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(previous) = server_id.and_then(|id| conn.baseline_ciphers.get(id)) {
+        if previous.login.folder_name == item.folder_name && previous.login.folder_id.is_some() {
+            return Ok(previous.login.folder_id.clone());
+        }
+    }
+    let Some(name) = item.folder_name.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    conn.server_folders_by_name.get(name).filter(|id| !id.is_empty()).cloned()
+        .map(Some).ok_or_else(|| format!("未取得文件夹「{name}」的云端 ID，已跳过「{}」", item.name))
+}
+
+/// The last confirmed server state includes successful writes since the last pull.
+/// Never use the edited local workspace or a stale pull as the rollback snapshot.
 pub fn write_presync_backup_snapshot(
     conn: &BitwardenConnection,
     backup_dir: &Path,
+    password: &str,
 ) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(backup_dir)
-        .map_err(|e| format!("创建写前备份目录失败: {e}"))?;
-
-    let ts = Utc::now().format("%Y%m%d-%H%M%S");
-    let file_path = backup_dir.join(format!("{PRESYNC_BACKUP_PREFIX}{ts}.json"));
-
-    let mut backup_session = VaultSession::new();
-    backup_session.folders = conn.pre_sync_folders.clone();
-    backup_session.logins = conn.pre_sync_logins.clone();
-    backup_session.non_logins = conn.pre_sync_non_logins.clone();
-
-    write_bitwarden_export_file(&backup_session, &file_path)?;
-    backup_session.clear();
+    let scope = Sha256::digest(cloud_account_key(conn).as_bytes());
+    let dir = backup_dir.join(format!("account-{}", &format!("{scope:x}")[..24]));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建写前备份目录失败: {e}"))?;
+    let ts = Utc::now().format("%Y%m%d-%H%M%S%9f");
+    let file_path = dir.join(format!("{PRESYNC_BACKUP_PREFIX}{ts}-{}.vmvault", Uuid::new_v4().simple()));
+    let mut snapshot = VaultSession::new();
+    snapshot.folders = conn.pre_sync_folders.clone();
+    snapshot.non_logins = conn.pre_sync_non_logins.clone();
+    let mut folder_ids: HashSet<_> = snapshot.folders.iter().map(|f| f.id.clone()).collect();
+    for (name, id) in &conn.server_folders_by_name {
+        if folder_ids.insert(id.clone()) {
+            snapshot.folders.push(FolderRecord { id: id.clone(), name: name.clone(), source_id: String::new() });
+        }
+    }
+    snapshot.logins = conn.baseline_ciphers.values().map(|baseline| {
+        let mut item = baseline.login.clone();
+        item.original_id = Some(baseline.server_id.clone());
+        if let Some(date) = &baseline.revision_date {
+            item.revision_date = Some(date.clone());
+        }
+        item
+    }).collect();
+    crate::local_vault::save_snapshot(&snapshot, &file_path, password)?;
     Ok(file_path)
 }
 
@@ -1660,23 +1796,7 @@ pub fn write_presync_backup_snapshot(
 /// longer exist on the server (`creates` from this account's source, kept after a reconnect).
 /// New items imported from other files survive a re-pull, so they are not counted.
 pub fn pending_server_change_count(conn: &BitwardenConnection, session: &VaultSession) -> usize {
-    let plan = compute_sync_diff(conn, session);
-    let cloud_ids: HashSet<&str> = session
-        .logins
-        .iter()
-        .filter(|l| Some(l.source_id.as_str()) == conn.source_id.as_deref())
-        .map(|l| l.id.as_str())
-        .collect();
-    let cloud_creates = plan
-        .creates
-        .iter()
-        .filter(|c| {
-            c.local_id
-                .as_deref()
-                .is_some_and(|id| cloud_ids.contains(id))
-        })
-        .count();
-    plan.updates.len() + plan.trashes.len() + cloud_creates
+    compute_sync_diff(conn, session).pending_local_changes
 }
 
 /// Identifies the vault account behind a cloud source. The user id (JWT `sub`) is stable even if
@@ -1799,6 +1919,7 @@ pub async fn execute_sync_writeback(
     conn: &mut BitwardenConnection,
     session_mutex: &std::sync::Mutex<VaultSession>,
     backup_dir: &Path,
+    backup_password: Zeroizing<String>,
 ) -> Result<SyncWritebackResultDto, String> {
     // Snapshot plan + needed login clones briefly under lock (never held across .await)
     let (plan, create_items, update_items) = {
@@ -1836,7 +1957,8 @@ pub async fn execute_sync_writeback(
     };
 
     // Step 1: Mandatory pre-sync backup snapshot on disk (0600 on Unix)
-    let backup_path = write_presync_backup_snapshot(conn, backup_dir)?;
+    let backup_path = write_presync_backup_snapshot(conn, backup_dir, &backup_password)?;
+    drop(backup_password);
 
     let client = build_http_client()?;
     ensure_fresh_access_token(conn, &client).await?;
@@ -1846,6 +1968,7 @@ pub async fn execute_sync_writeback(
     let mut trashed_count = 0usize;
     let mut errors = Vec::new();
     let mut newly_assigned_ids: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut server_revisions = HashMap::new();
     let mut updated_folder_ids: Vec<(String, Option<String>)> = Vec::new();
 
     // Step 2: Create missing folders
@@ -1872,11 +1995,17 @@ pub async fn execute_sync_writeback(
                         .and_then(|o| get_json_ci(o, "id"))
                         .and_then(Value::as_str)
                     {
+                        if fid.is_empty() {
+                            errors.push(format!("创建文件夹「{folder_name}」返回空 ID"));
+                            continue;
+                        }
                         conn.server_folders_by_name
                             .insert(folder_name.clone(), fid.to_string());
                         folders_created += 1;
+                        continue;
                     }
                 }
+                errors.push(format!("创建文件夹「{folder_name}」未返回 ID"));
             }
             Ok(resp) => {
                 let st = resp.status();
@@ -1896,10 +2025,13 @@ pub async fn execute_sync_writeback(
             continue;
         };
 
-        let folder_id = item
-            .folder_name
-            .as_deref()
-            .and_then(|fname| conn.server_folders_by_name.get(fname).cloned());
+        let folder_id = match write_folder_id(conn, item, None) {
+            Ok(id) => id,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
 
         let payload = match build_encrypted_cipher_payload(
             item,
@@ -1944,12 +2076,15 @@ pub async fn execute_sync_writeback(
                             .and_then(|o| get_json_ci(o, "revisiondate"))
                             .and_then(Value::as_str)
                             .map(ToString::to_string);
+                        if let Some(revision) = &new_rev {
+                            server_revisions.insert(local_id.clone(), revision.clone());
+                        }
                         conn.baseline_ciphers.insert(
                             new_id.to_string(),
                             ServerCipherBaseline {
                                 server_id: new_id.to_string(),
                                 revision_date: new_rev,
-                                login: item.clone(),
+                                login: server_login(item, folder_id.clone()),
                                 missing_uri_checksum: false,
                             },
                         );
@@ -1989,10 +2124,13 @@ pub async fn execute_sync_writeback(
             continue;
         };
 
-        let folder_id = item
-            .folder_name
-            .as_deref()
-            .and_then(|fname| conn.server_folders_by_name.get(fname).cloned());
+        let folder_id = match write_folder_id(conn, item, Some(server_id)) {
+            Ok(id) => id,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let last_known_rev = conn
             .baseline_ciphers
             .get(server_id)
@@ -2038,14 +2176,17 @@ pub async fn execute_sync_writeback(
                             .and_then(|o| get_json_ci(o, "revisiondate"))
                             .and_then(Value::as_str)
                             .map(ToString::to_string)
-                    })
-                    .or_else(|| last_known_rev.map(ToString::to_string));
+                    });
+                if let Some(revision) = &new_rev {
+                    server_revisions.insert(local_id.clone(), revision.clone());
+                }
+                let new_rev = new_rev.or_else(|| last_known_rev.map(ToString::to_string));
                 conn.baseline_ciphers.insert(
                     server_id.clone(),
                     ServerCipherBaseline {
                         server_id: server_id.clone(),
                         revision_date: new_rev,
-                        login: item.clone(),
+                        login: server_login(item, folder_id.clone()),
                         missing_uri_checksum: false,
                     },
                 );
@@ -2105,12 +2246,12 @@ pub async fn execute_sync_writeback(
         session_mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .commit_server_writeback(&newly_assigned_ids, &updated_folder_ids);
+            .commit_server_writeback(&newly_assigned_ids, &updated_folder_ids, &server_revisions);
     }
 
     // Pruned last: a pruning failure is only a warning and must not reach the `errors` check
     // that gates the Trash step above.
-    if let Err(e) = prune_presync_backups(backup_dir, PRESYNC_BACKUP_KEEP, &backup_path) {
+    if let Err(e) = prune_presync_backups(backup_path.parent().unwrap(), PRESYNC_BACKUP_KEEP, &backup_path) {
         errors.push(format!("警告：{e}"));
     }
 
@@ -2145,6 +2286,7 @@ fn collect_checksum_repairs(conn: &BitwardenConnection) -> Vec<(String, VaultLog
 pub async fn repair_missing_uri_checksums(
     conn: &mut BitwardenConnection,
     backup_dir: &Path,
+    backup_password: Zeroizing<String>,
 ) -> Result<SyncWritebackResultDto, String> {
     let items_to_repair = collect_checksum_repairs(conn);
 
@@ -2152,17 +2294,21 @@ pub async fn repair_missing_uri_checksums(
         return Err("当前云端没有缺少 uriChecksum 的登录条目".to_string());
     }
 
-    let backup_path = write_presync_backup_snapshot(conn, backup_dir)?;
+    let backup_path = write_presync_backup_snapshot(conn, backup_dir, &backup_password)?;
+    drop(backup_password);
     let client = build_http_client()?;
     ensure_fresh_access_token(conn, &client).await?;
     let mut updated_count = 0usize;
     let mut errors = Vec::new();
 
     for (server_id, item) in &items_to_repair {
-        let folder_id = item
-            .folder_name
-            .as_deref()
-            .and_then(|fname| conn.server_folders_by_name.get(fname).cloned());
+        let folder_id = match write_folder_id(conn, item, Some(server_id)) {
+            Ok(id) => id,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let last_known_rev = conn
             .baseline_ciphers
             .get(server_id)
@@ -2233,7 +2379,7 @@ pub async fn repair_missing_uri_checksums(
 
     // Pruned last: a pruning failure is only a warning and must not reach the `errors` check
     // that gates the Trash step above.
-    if let Err(e) = prune_presync_backups(backup_dir, PRESYNC_BACKUP_KEEP, &backup_path) {
+    if let Err(e) = prune_presync_backups(backup_path.parent().unwrap(), PRESYNC_BACKUP_KEEP, &backup_path) {
         errors.push(format!("警告：{e}"));
     }
 
@@ -2522,7 +2668,8 @@ mod tests {
             server_folders_by_name: server_folders,
             baseline_ciphers: baseline,
             pre_sync_folders: parsed.folders.clone(),
-            pre_sync_logins: parsed.logins.clone(),
+            pull_activity: None,
+            pre_sync_logins: vec![], // Simulate an empty pull followed by successful creates.
             pre_sync_non_logins: vec![],
             org_skipped_count: 0,
             undecryptable_skipped_count: 0,
@@ -2578,9 +2725,15 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
             session.logins[0].name
         );
 
-        // Verify mandatory pre-sync backup writes a valid 0600 JSON snapshot
+        // Verify mandatory pre-sync backup writes a valid encrypted snapshot
         let tmp_dir = std::env::temp_dir().join(format!("vaultmerge_presync_{}", Uuid::new_v4()));
-        let backup_path = write_presync_backup_snapshot(&conn, &tmp_dir).unwrap();
+        let pass = "test-only backup phrase";
+        assert!(write_presync_backup_snapshot(&conn, &tmp_dir, "short").is_err());
+        let backup_path = write_presync_backup_snapshot(&conn, &tmp_dir, pass).unwrap();
+        assert!(is_presync_backup_name(backup_path.file_name().unwrap().to_str().unwrap()));
+        let restored = crate::local_vault::read(&backup_path, pass).unwrap();
+        assert_eq!(restored.logins.len(), conn.baseline_ciphers.len());
+        assert!(restored.logins.iter().all(|l| l.folder_name.as_deref() != Some("Work")));
         assert!(backup_path.exists());
         #[cfg(unix)]
         {
@@ -2653,6 +2806,7 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
             server_folders_by_name: HashMap::new(),
             baseline_ciphers: HashMap::new(),
             pre_sync_folders: vec![],
+            pull_activity: None,
             pre_sync_logins: vec![],
             pre_sync_non_logins: vec![],
             org_skipped_count: 0,
@@ -2842,6 +2996,13 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
             vec!["更新密码".to_string(), "补充 TOTP 2FA".to_string()]
         );
 
+        let mut changed = server.clone();
+        changed.uris[0].match_type = Some(Value::Null);
+        assert!(login_sync_changes(server, &changed).is_empty());
+        changed.uris[0].match_type = Some(Value::from(3));
+        changed.password_history[0].password = SecretString::from("Other");
+        assert_eq!(login_sync_changes(server, &changed), ["更新网址匹配规则", "更新密码历史"]);
+
         // Shrinking password history is a server-visible change and must not count as unchanged
         let mut trimmed = server.clone();
         trimmed.password_history.clear();
@@ -2872,6 +3033,7 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
             server_folders_by_name: HashMap::new(),
             baseline_ciphers: HashMap::new(),
             pre_sync_folders: vec![],
+            pull_activity: None,
             pre_sync_logins: vec![],
             pre_sync_non_logins: vec![],
             org_skipped_count: 0,
@@ -2887,6 +3049,62 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
         let (head, _) = enc.rsplit_once('|').unwrap();
         let (_, other_mac) = other.rsplit_once('|').unwrap();
         format!("{head}|{other_mac}")
+    }
+
+    #[test]
+    fn pull_activity_tracks_only_successful_pulls_without_secret_values() {
+        let key = make_test_sym_key();
+        let mut conn = empty_test_conn(key.clone());
+        let enc = |s: &str| encrypt_string(s, &key).unwrap();
+        let login = |id: &str| serde_json::json!({
+            "id": id, "type": 1, "name": enc(id),
+            "login": {"username": enc("alice"), "password": enc("history-test-secret"),
+                "totp": enc("private-totp"), "uris": [{"uri": enc("https://a.example.org")}],
+                "fido2Credentials": [{"credentialId": enc("key-id"), "keyValue": enc("key-material")}]}
+        });
+        let first = serde_json::json!({"ciphers": [login("changed"),login("gone"),login("trash"),login("same")]});
+        parse_sync_response_json(&mut conn, first.as_object().unwrap(), "a".into()).unwrap();
+        assert!(conn.pull_activity.is_none());
+        let mut changed = login("changed");
+        changed["login"] = serde_json::json!({"username": enc("alice"),
+            "uris": [{"uri":enc("https://new.example.com")}]});
+        let mut trash = login("trash");
+        trash["deletedDate"] = serde_json::json!("2026-12-17T00:00:00Z");
+        let second = serde_json::json!({"ciphers": [changed, trash, login("same"), login("new")]});
+        parse_sync_response_json(&mut conn, second.as_object().unwrap(), "b".into()).unwrap();
+        let report = conn.pull_activity.as_ref().unwrap();
+        assert_eq!(report.entries.len(), 4);
+        for kind in ["updated", "added", "trashed", "missing"] {
+            assert!(report.entries.iter().any(|e| e.kind == kind));
+        }
+        let warning = report.entries[0].warning.as_deref().unwrap();
+        for label in ["密码", "TOTP", "Passkey", "主站点"] {
+            assert!(warning.contains(label));
+        }
+        let wire = serde_json::to_string(report).unwrap();
+        for secret in ["history-test-secret", "private-totp", "key-material", "key-id"] {
+            assert!(!wire.contains(secret));
+        }
+        assert!(parse_sync_response_json(&mut conn, &Map::new(), "bad".into()).is_err());
+        assert_eq!(conn.source_id.as_deref(), Some("b"));
+        parse_sync_response_json(&mut conn, first.as_object().unwrap(), "c".into()).unwrap();
+        assert!(conn.pull_activity.as_ref().unwrap().entries.iter().any(|e| e.kind == "restored"));
+        parse_sync_response_json(&mut conn, first.as_object().unwrap(), "d".into()).unwrap();
+        assert!(conn.pull_activity.as_ref().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn incomplete_pulls_do_not_report_spurious_disappearances_or_additions() {
+        let (mut conn, file) = conn_with_server_items(2);
+        conn.pre_sync_logins = file.logins;
+        let mut partial = conn.baseline_ciphers.clone();
+        partial.remove("srv-0");
+        let report = compare_pulls(&conn, &partial, &[], 1, "now").unwrap();
+        assert!(report.incomplete && report.entries.is_empty());
+        conn.pre_sync_logins.clear();
+        conn.undecryptable_skipped_count = 1;
+        let report = compare_pulls(&conn, &partial, &[], 0, "now").unwrap();
+        assert!(report.incomplete && report.entries.is_empty());
     }
 
     #[test]
@@ -2993,6 +3211,23 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
     }
 
     #[test]
+    fn missing_folder_never_becomes_an_implicit_move_to_root() {
+        let (mut conn, file) = conn_with_server_items(1);
+        let mut item = file.logins[0].clone();
+        item.folder_name = Some("Work".into());
+        item.folder_id = Some("external".into());
+        assert!(write_folder_id(&conn, &item, None).is_err());
+        assert!(write_folder_id(&conn, &item, Some("srv-0")).is_err());
+        conn.server_folders_by_name.insert("Work".into(), "new".into());
+        assert_eq!(write_folder_id(&conn, &item, None).unwrap().as_deref(), Some("new"));
+        conn.baseline_ciphers.get_mut("srv-0").unwrap().login =
+            server_login(&item, Some("original".into()));
+        assert_eq!(write_folder_id(&conn, &item, Some("srv-0")).unwrap().as_deref(), Some("original"));
+        item.folder_name = None;
+        assert_eq!(write_folder_id(&conn, &item, Some("srv-0")).unwrap(), None);
+    }
+
+    #[test]
     fn test_pending_changes_and_mass_trash_circuit_breaker() {
         let (conn, parsed) = conn_with_server_items(12);
         let mut session = VaultSession::new();
@@ -3026,7 +3261,7 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
     fn test_prune_presync_backups_keeps_newest_and_ignores_unrelated_files() {
         let dir = std::env::temp_dir().join(format!("vaultmerge_prune_{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let name = |day: u32| format!("{PRESYNC_BACKUP_PREFIX}202601{day:02}-120000.json");
+        let name = |day: u32| format!("{PRESYNC_BACKUP_PREFIX}202601{day:02}-120000000000000-0123456789abcdef0123456789abcdef.vmvault");
         for day in 1..=13 {
             std::fs::write(dir.join(name(day)), "{}").unwrap();
         }
@@ -3035,11 +3270,13 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
             "vaultmerge-presync-backup-notes.json",
             "vaultmerge-presync-backup-20260101-120000.json.bak",
             "my-export.json",
+            "vaultmerge-presync-backup-20260101-120000.json",
+            "manual.vmvault",
         ];
         for f in untouched {
             std::fs::write(dir.join(f), "keep").unwrap();
         }
-        std::fs::create_dir(dir.join(format!("{PRESYNC_BACKUP_PREFIX}20250101-000000.json")))
+        std::fs::create_dir(dir.join(format!("{PRESYNC_BACKUP_PREFIX}20250101-000000000000000-0123456789abcdef0123456789abcdef.vmvault")))
             .unwrap();
         // A symlink with a matching (old) name must be skipped, and its target left intact
         let outside = std::env::temp_dir().join(format!("vaultmerge_outside_{}", Uuid::new_v4()));
@@ -3047,7 +3284,7 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
         #[cfg(unix)]
         std::os::unix::fs::symlink(
             &outside,
-            dir.join(format!("{PRESYNC_BACKUP_PREFIX}20240101-000000.json")),
+            dir.join(format!("{PRESYNC_BACKUP_PREFIX}20240101-000000000000000-0123456789abcdef0123456789abcdef.vmvault")),
         )
         .unwrap();
 
@@ -3067,14 +3304,14 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
         assert!((2..=4).all(|d| !remaining.contains(&name(d))));
         assert!((5..=13).all(|d| remaining.contains(&name(d))));
         assert!(dir
-            .join(format!("{PRESYNC_BACKUP_PREFIX}20250101-000000.json"))
+            .join(format!("{PRESYNC_BACKUP_PREFIX}20250101-000000000000000-0123456789abcdef0123456789abcdef.vmvault"))
             .is_dir());
         for f in untouched {
             assert!(dir.join(f).exists(), "{f} must not be deleted");
         }
         #[cfg(unix)]
         assert!(dir
-            .join(format!("{PRESYNC_BACKUP_PREFIX}20240101-000000.json"))
+            .join(format!("{PRESYNC_BACKUP_PREFIX}20240101-000000000000000-0123456789abcdef0123456789abcdef.vmvault"))
             .symlink_metadata()
             .is_ok());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "user data");
@@ -3142,6 +3379,7 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
         );
 
         let plan = compute_sync_diff(&conn, &session);
+        assert!(plan.has_changes);
         assert_eq!(plan.duplicate_server_refs.len(), 1);
         assert_eq!(plan.duplicate_server_refs[0].server_id, "srv-1");
         assert_eq!(plan.duplicate_server_refs[0].local_items.len(), 2);
@@ -3215,6 +3453,7 @@ Linear,https://linear.app,alice,NewPass!456,,,Work\n";
         assert_eq!(plan.creates.len(), 1);
         assert!(plan.creates[0].changes[0].starts_with("云端已不存在"));
         // Both kept items are protected by the re-pull guard
+        assert_eq!(plan.pending_local_changes, 2);
         assert_eq!(pending_server_change_count(&new_conn, &session), 2);
     }
 }

@@ -12,6 +12,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { PasswordHistory } from "./PasswordHistory";
 import { revealItemSecret } from "../api";
 import type { MaskedItemDto, UpdateItemPatch } from "../types";
 
@@ -73,11 +74,13 @@ export function ItemEditModal({
   onDelete,
   busy,
 }: ItemEditModalProps) {
-  const [loadingSecret, setLoadingSecret] = useState(false);
+  const [loadingSecret, setLoadingSecret] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [showSeed, setShowSeed] = useState(false);
   const [totp, setTotp] = useState("");
   const [uriList, setUriList] = useState<string[]>([]);
   const [removedPasskeyFps, setRemovedPasskeyFps] = useState<string[]>([]);
@@ -110,13 +113,15 @@ export function ItemEditModal({
 
     let active = true;
     setLoadingSecret(true);
-    revealItemSecret(item.id)
+    setLoadFailed(false);
+    revealItemSecret(item.id, true)
       .then((secret) => {
         if (!active) return;
         setPassword(secret.password);
         setTotp(secret.totp ?? "");
         setNotes(secret.notes ?? "");
       })
+      .catch(() => { if (active) setLoadFailed(true); })
       .finally(() => {
         if (active) setLoadingSecret(false);
       });
@@ -132,11 +137,22 @@ export function ItemEditModal({
     return () => window.clearTimeout(t);
   }, [confirmDelete]);
 
+  useEffect(() => {
+    if (!showSeed && !showPassword) return;
+    function hide() { setShowSeed(false); setShowPassword(false); }
+    const timeout = window.setTimeout(hide, 20000);
+    window.addEventListener("blur", hide);
+    return () => {
+      window.clearTimeout(timeout);
+      window.removeEventListener("blur", hide);
+    };
+  }, [showSeed, showPassword]);
+
   if (!item) return null;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!item || loadingSecret) return;
+    if (!item || loadingSecret || loadFailed) return;
 
     const uris = uriList
       .map((s) => s.trim())
@@ -195,7 +211,7 @@ export function ItemEditModal({
           </button>
         </div>
 
-        {loadingSecret ? (
+        {loadFailed ? <div role="alert">读取条目失败，已停用保存。请关闭后重试。</div> : loadingSecret ? (
           <div style={{ padding: "32px 0", textAlign: "center", color: "var(--text-secondary)", fontSize: 13 }}>
             正在从 Rust 后端按需读取条目详情...
           </div>
@@ -267,19 +283,23 @@ export function ItemEditModal({
                   随机强密
                 </button>
               </div>
+              <PasswordHistory key={item.id} itemId={item.id} busy={busy}
+                onUse={value => { setShowPassword(false); setPassword(value); }} />
             </div>
 
             <div className="field-row">
               <label className="field-label" htmlFor="edit-totp">
                 TOTP 2FA 密钥或 otpauth:// URI（可选）
               </label>
-              <input
-                id="edit-totp"
-                className="input mono"
-                value={totp}
-                onChange={(e) => setTotp(e.target.value)}
-                placeholder="JBSWY3DPEHPK3PXP 或 otpauth://totp/..."
-              />
+              <div style={{display: "flex", gap: 8, alignItems: "center"}}>
+                <input id="edit-totp" className="input mono" autoComplete="off"
+                  type={showSeed ? "text" : "password"} style={{flex: 1}} value={totp}
+                  onChange={(e) => setTotp(e.target.value)}
+                  placeholder="Base32 密钥或 otpauth://totp/..." />
+                <button type="button" className="btn btn-sm" onClick={() => setShowSeed(!showSeed)}>
+                  {showSeed ? "隐藏密钥" : "显示密钥"}
+                </button>
+              </div>
             </div>
 
             {/* Passkey Management Section — always prominently visible right under TOTP */}

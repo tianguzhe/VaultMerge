@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -13,8 +13,22 @@ import {
   X,
 } from "lucide-react";
 import type { MaskedItemDto, SiteClusterDto } from "../types";
+import { formatRevision, recentItems } from "../recentItems";
 import { SecretCell, StrengthBadge } from "./SecretCell";
 import { ItemRowActions } from "./ItemEditModal";
+
+type SortMode = "count" | "alpha" | "recent";
+const sortKey = "vaultmerge.siteSort";
+const pageSize = 100;
+
+function readSortMode(): SortMode {
+  try {
+    const saved = localStorage.getItem(sortKey);
+    return saved === "recent" || saved === "alpha" ? saved : "count";
+  } catch {
+    return "count";
+  }
+}
 
 interface SiteClustersViewProps {
   clusters: SiteClusterDto[];
@@ -37,7 +51,9 @@ export function SiteClustersView({
 }: SiteClustersViewProps) {
   const [query, setQuery] = useState("");
   const [onlyMultiAccount, setOnlyMultiAccount] = useState(false);
-  const [sortMode, setSortMode] = useState<"count" | "alpha">("count");
+  const [sortMode, setSortMode] = useState<SortMode>(readSortMode);
+  const toolbar = useRef<HTMLDivElement>(null);
+  const [limit, setLimit] = useState(pageSize);
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [confirmDeleteSiteKey, setConfirmDeleteSiteKey] = useState<string | null>(null);
@@ -73,7 +89,15 @@ export function SiteClustersView({
     [selectedIds, allItemsById]
   );
 
+  function resetList() {
+    toolbar.current?.closest(".content-scroll")?.scrollTo(0, 0);
+    setLimit(pageSize);
+    setConfirmBatchDelete(false);
+    setConfirmDeleteSiteKey(null);
+  }
+
   function toggleSelect(id: string) {
+    setConfirmBatchDelete(false);
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
@@ -85,10 +109,20 @@ export function SiteClustersView({
     setSelectedIds([]);
   }
 
+  const eligible = useMemo(
+    () => onlyMultiAccount ? clusters.filter((c) => c.accountCount >= 2) : clusters,
+    [clusters, onlyMultiAccount]
+  );
+
+  const recent = useMemo(
+    () => sortMode === "recent" ? recentItems(eligible, query) : null,
+    [eligible, query, sortMode]
+  );
+
   const filtered = useMemo(() => {
+    if (sortMode === "recent") return [];
     const q = query.trim().toLowerCase();
-    const list = clusters.filter((c) => {
-      if (onlyMultiAccount && c.accountCount < 2) return false;
+    const list = eligible.filter((c) => {
       if (!q) return true;
       if (c.siteDisplay.toLowerCase().includes(q)) return true;
       return c.items.some(
@@ -104,15 +138,118 @@ export function SiteClustersView({
       );
     }
     return list;
-  }, [clusters, query, onlyMultiAccount, sortMode]);
+  }, [eligible, query, sortMode]);
 
   function toggleExpand(siteKey: string) {
     setExpandedKeys((prev) => ({ ...prev, [siteKey]: !prev[siteKey] }));
   }
 
+  function renderItem(item: MaskedItemDto) {
+    const isSelected = selectedIds.includes(item.id);
+    return (
+      <div
+        key={item.id}
+        className={`cluster-row ${isSelected ? "selected" : ""}`}
+      >
+        <input
+          type="checkbox"
+          checked={isSelected}
+          onChange={() => toggleSelect(item.id)}
+          title="勾选多条后可手动合并或批量删除"
+          style={{ cursor: "pointer", margin: 0 }}
+        />
+        <div style={{ minWidth: 0 }}>
+          {recent && (
+            <div title={item.revisionDate ?? undefined} style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 3 }}>
+              {formatRevision(item.revisionDate)}
+            </div>
+          )}
+          <div style={{ fontSize: 13.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <span className="truncate" title={item.name}>
+              {item.name}
+            </span>
+            {item.isFromPrimary && (
+              <span className="pill pill-primary">主库</span>
+            )}
+          </div>
+          <div
+            className="mono truncate"
+            style={{
+              fontSize: 12.5,
+              color: "var(--text-secondary)",
+              marginTop: 3,
+            }}
+            title={item.username || "（无用户名）"}
+          >
+            {item.username || "（无用户名）"}
+          </div>
+          <div
+            className="truncate"
+            style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}
+            title={item.sourceLabel}
+          >
+            {recent && item.siteDisplay + " · "}{item.sourceLabel}
+          </div>
+        </div>
+
+        <SecretCell
+          item={item}
+          onNotify={onNotify}
+          showNotesWhenRevealed={false}
+        />
+
+        <div className="cluster-row-right">
+          <div className="cluster-badges">
+            <StrengthBadge score={item.strengthScore} />
+            {item.hasTotp && (
+              <span className="pill pill-emerald" title="含 TOTP 2FA">
+                <ShieldCheck size={11} /> 2FA
+              </span>
+            )}
+            {item.passkeyCount > 0 && (
+              <button
+                type="button"
+                className="pill pill-emerald"
+                style={{ cursor: "pointer" }}
+                onClick={() => onEditItem(item)}
+                title={
+                  (item.passkeys ?? []).length > 0
+                    ? (item.passkeys ?? [])
+                        .map(
+                          (p, i) =>
+                            `Passkey #${i + 1}: ${p.rpId || "未知域名"} · ${p.userName || "无账号"} · ID ${p.credentialIdShort}${
+                              p.creationDate
+                                ? ` · ${p.creationDate.slice(0, 16).replace("T", " ")}`
+                                : ""
+                            }`
+                        )
+                        .join("\n") + "\n（点击打开编辑弹窗管理或删除 Passkey）"
+                    : "点击打开编辑弹窗管理或删除 Passkey"
+                }
+              >
+                <KeyRound size={11} /> ×{item.passkeyCount}
+              </button>
+            )}
+            {item.folderName && (
+              <span className="pill" title={item.folderName}>
+                <Folder size={11} /> {item.folderName}
+              </span>
+            )}
+          </div>
+          <ItemRowActions
+            item={item}
+            onEdit={onEditItem}
+            onDelete={onDeleteItem}
+            busy={busy}
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="sticky-toolbar">
+      <div ref={toolbar} className="sticky-toolbar">
         <div style={{ position: "relative", flex: "1 1 240px", maxWidth: 400, minWidth: 180 }}>
           <Search
             size={14}
@@ -124,7 +261,10 @@ export function SiteClustersView({
             style={{ width: "100%", paddingLeft: 30 }}
             placeholder="搜索域名、用户名、条目名称或文件夹..."
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              resetList();
+              setQuery(e.target.value);
+            }}
           />
         </div>
 
@@ -174,10 +314,19 @@ export function SiteClustersView({
           <select
             className="input input-sm"
             value={sortMode}
-            onChange={(e) => setSortMode(e.target.value as "count" | "alpha")}
+            onChange={(e) => {
+              resetList();
+              setSortMode(e.target.value as SortMode);
+              try {
+                localStorage.setItem(sortKey, e.target.value);
+              } catch {
+                // Sorting still works when persistent storage is disabled.
+              }
+            }}
             aria-label="站点排序方式"
           >
             <option value="count">排序：冲突/多账号优先</option>
+            <option value="recent">排序：最近修改（按条目）</option>
             <option value="alpha">排序：按域名 A-Z（删除不跳动）</option>
           </select>
 
@@ -195,22 +344,34 @@ export function SiteClustersView({
             <input
               type="checkbox"
               checked={onlyMultiAccount}
-              onChange={(e) => setOnlyMultiAccount(e.target.checked)}
+              onChange={(e) => {
+                resetList();
+                setOnlyMultiAccount(e.target.checked);
+              }}
             />
             仅多账号（≥ 2）
           </label>
         </div>
       </div>
 
-      {filtered.length === 0 ? (
+      {(recent ?? filtered).length === 0 ? (
         <div className="card empty-state">
           <Globe size={34} color="#64748b" />
           <div style={{ fontSize: 14.5, fontWeight: 600, color: "var(--text-primary)" }}>
-            没有匹配的站点聚合结果
+            {recent ? "没有匹配的登录条目" : "没有匹配的站点聚合结果"}
           </div>
           <div style={{ fontSize: 13 }}>
             请先导入密码库文件，或调整搜索筛选条件。
           </div>
+        </div>
+      ) : recent ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {recent.slice(0, limit).map(renderItem)}
+          {recent.length > limit && (
+            <button className="btn btn-sm" onClick={() => setLimit(limit + pageSize)}>
+              加载更多（已显示 {limit} / {recent.length}）
+            </button>
+          )}
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -329,103 +490,7 @@ export function SiteClustersView({
                       background: "rgba(2, 6, 23, 0.25)",
                     }}
                   >
-                    {cluster.items.map((item) => {
-                      const isSelected = selectedIds.includes(item.id);
-                      return (
-                      <div
-                        key={item.id}
-                        className={`cluster-row ${isSelected ? "selected" : ""}`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => toggleSelect(item.id)}
-                          title="勾选多条后可手动合并或批量删除"
-                          style={{ cursor: "pointer", margin: 0 }}
-                        />
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 13.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                            <span className="truncate" title={item.name}>
-                              {item.name}
-                            </span>
-                            {item.isFromPrimary && (
-                              <span className="pill pill-primary">主库</span>
-                            )}
-                          </div>
-                          <div
-                            className="mono truncate"
-                            style={{
-                              fontSize: 12.5,
-                              color: "var(--text-secondary)",
-                              marginTop: 3,
-                            }}
-                            title={item.username || "（无用户名）"}
-                          >
-                            {item.username || "（无用户名）"}
-                          </div>
-                          <div
-                            className="truncate"
-                            style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}
-                            title={item.sourceLabel}
-                          >
-                            {item.sourceLabel}
-                          </div>
-                        </div>
-
-                        <SecretCell
-                          item={item}
-                          onNotify={onNotify}
-                          showNotesWhenRevealed={false}
-                        />
-
-                        <div className="cluster-row-right">
-                          <div className="cluster-badges">
-                            <StrengthBadge score={item.strengthScore} />
-                            {item.hasTotp && (
-                              <span className="pill pill-emerald" title="含 TOTP 2FA">
-                                <ShieldCheck size={11} /> 2FA
-                              </span>
-                            )}
-                            {item.passkeyCount > 0 && (
-                              <button
-                                type="button"
-                                className="pill pill-emerald"
-                                style={{ cursor: "pointer" }}
-                                onClick={() => onEditItem(item)}
-                                title={
-                                  (item.passkeys ?? []).length > 0
-                                    ? (item.passkeys ?? [])
-                                        .map(
-                                          (p, i) =>
-                                            `Passkey #${i + 1}: ${p.rpId || "未知域名"} · ${p.userName || "无账号"} · ID ${p.credentialIdShort}${
-                                              p.creationDate
-                                                ? ` · ${p.creationDate.slice(0, 16).replace("T", " ")}`
-                                                : ""
-                                            }`
-                                        )
-                                        .join("\n") + "\n（点击打开编辑弹窗管理或删除 Passkey）"
-                                    : "点击打开编辑弹窗管理或删除 Passkey"
-                                }
-                              >
-                                <KeyRound size={11} /> ×{item.passkeyCount}
-                              </button>
-                            )}
-                            {item.folderName && (
-                              <span className="pill" title={item.folderName}>
-                                <Folder size={11} /> {item.folderName}
-                              </span>
-                            )}
-                          </div>
-                          <ItemRowActions
-                            item={item}
-                            onEdit={onEditItem}
-                            onDelete={onDeleteItem}
-                            busy={busy}
-                          />
-                        </div>
-                      </div>
-                      );
-                    })}
+                    {cluster.items.map((item) => renderItem(item))}
                   </div>
                 )}
               </div>

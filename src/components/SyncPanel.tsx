@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { PullReport } from "./PullReport";
+import { formatRevision } from "../recentItems";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -39,6 +41,8 @@ import type {
 } from "../types";
 
 interface SyncPanelProps {
+  busy: boolean;
+  setBusy: (working: boolean) => void;
   connection: SyncConnectionStatusDto;
   snapshotVersion: number;
   onConnectionChange: (conn: SyncConnectionStatusDto) => void;
@@ -47,6 +51,7 @@ interface SyncPanelProps {
 }
 
 export function SyncPanel({
+  busy, setBusy,
   connection,
   snapshotVersion,
   onConnectionChange,
@@ -63,9 +68,10 @@ export function SyncPanel({
   >([]);
   const [selected2fa, setSelected2fa] = useState<number | null>(null);
   const [twoFactorCode, setTwoFactorCode] = useState("");
-  const [busy, setBusy] = useState(false);
+  const previewVersion = useRef(0);
 
   const [diffPlan, setDiffPlan] = useState<SyncDiffPlanDto | null>(null);
+  const [backupAction, setBackupAction] = useState<"repair" | "write" | null>(null);
   const [backupDir, setBackupDir] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [trashExpanded, setTrashExpanded] = useState(false);
@@ -73,9 +79,7 @@ export function SyncPanel({
     useState<SyncWritebackResultDto | null>(null);
   // Two-click confirmation before a refresh discards un-written local edits (key = action).
   const [discardArmed, setDiscardArmed] = useState<string | null>(null);
-  const pendingLocalChanges = diffPlan
-    ? diffPlan.updates.length + diffPlan.trashes.length
-    : 0;
+  const pendingLocalChanges = diffPlan?.pendingLocalChanges ?? 0;
 
   useEffect(() => {
     if (!discardArmed) return;
@@ -109,15 +113,20 @@ export function SyncPanel({
   }, []);
 
   const refreshDiff = useCallback(async () => {
+    const version = ++previewVersion.current;
+    setConfirmed(false);
+    setDiscardArmed(null);
+    setBackupAction(null);
+    setDiffPlan(null);
     if (!connection.connected) {
-      setDiffPlan(null);
       return;
     }
     try {
       const plan = await syncPreviewDiff();
-      setDiffPlan(plan);
-      setConfirmed(false);
+      if (version === previewVersion.current) setDiffPlan(plan);
     } catch (e) {
+      if (version !== previewVersion.current) return;
+      setDiffPlan(null);
       onNotify(`生成变更预览失败: ${String(e)}`, "error");
     }
   }, [connection.connected, onNotify]);
@@ -126,6 +135,7 @@ export function SyncPanel({
     if (connection.connected && connection.lastSyncedAt) {
       void refreshDiff();
     } else if (!connection.connected) {
+      previewVersion.current++;
       setDiffPlan(null);
       setLastWriteback(null);
     }
@@ -133,6 +143,7 @@ export function SyncPanel({
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
     if (!serverUrl.trim() || !email.trim() || !masterPassword) {
       onNotify("请完整填写服务器地址、邮箱和主密码", "error");
       return;
@@ -220,8 +231,12 @@ export function SyncPanel({
   }
 
   async function handleChooseBackupDir() {
-    const dir = await pickBackupDirectory();
-    if (dir) setBackupDir(dir);
+    try {
+      const dir = await pickBackupDirectory();
+      if (dir) setBackupDir(dir);
+    } catch (error) {
+      onNotify(String(error), "error");
+    }
   }
 
   async function handleRestoreTrash(serverIds: string[]) {
@@ -251,10 +266,10 @@ export function SyncPanel({
     }
   }
 
-  async function handleRepairUriChecksums() {
+  async function handleRepairUriChecksums(password: string) {
     setBusy(true);
     try {
-      const res = await syncRepairUriChecksums(backupDir);
+      const res = await syncRepairUriChecksums(backupDir, password);
       onConnectionChange(res.connection);
       onSnapshotUpdate(res.snapshot);
       setLastWriteback(res.result);
@@ -277,11 +292,11 @@ export function SyncPanel({
     }
   }
 
-  async function handleExecuteWriteback() {
+  async function handleExecuteWriteback(password: string) {
     if (!confirmed) return;
     setBusy(true);
     try {
-      const res = await syncExecuteWriteback(backupDir);
+      const res = await syncExecuteWriteback(backupDir, password);
       onConnectionChange(res.connection);
       onSnapshotUpdate(res.snapshot);
       setLastWriteback(res.result);
@@ -430,7 +445,7 @@ export function SyncPanel({
             • 通过 <span className="mono">/identity/accounts/prelogin</span> 自动识别 PBKDF2-SHA256 与 Argon2id 参数。<br />
             • 本地完成主密钥派生、HKDF-Expand 与 AES-256-CBC-HMAC 认证加解密；主密码派生后立即调用 <span className="mono">zeroize()</span> 擦除。<br />
             • 仅同步个人库条目，自动保护并跳过组织（Organization）条目，防止误改共享凭据。<br />
-            • 回写服务器前<strong>强制自动落盘一份 0600 权限本地原始快照</strong>，且重复条目默认移入服务器回收站（Soft Delete）而非硬删除。
+            • 回写服务器前<strong>强制自动落盘一份 加密快照</strong>，且重复条目默认移入服务器回收站（Soft Delete）而非硬删除。
           </div>
         </div>
       </div>
@@ -439,6 +454,13 @@ export function SyncPanel({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      {backupAction && <BackupPrompt dir={backupDir} choose={handleChooseBackupDir}
+        action={backupAction} cancel={() => setBackupAction(null)}
+        submit={password => {
+          setBackupAction(null);
+          if (backupAction === "repair") void handleRepairUriChecksums(password);
+          else void handleExecuteWriteback(password);
+        }} />}
       {/* Connection status card */}
       <div
         className="card"
@@ -481,7 +503,7 @@ export function SyncPanel({
                 {" "}
                 · 最近同步：
                 <span className="mono">
-                  {connection.lastSyncedAt.slice(0, 19).replace("T", " ")}
+                  {formatRevision(connection.lastSyncedAt)}
                 </span>
               </>
             )}
@@ -510,6 +532,8 @@ export function SyncPanel({
         </div>
       </div>
 
+      {connection.lastSyncedAt && <PullReport key={connection.pullActivity?.pulledAt} report={connection.pullActivity} />}
+
       {/* One-click batch repair for missing uriChecksum on server */}
       {connection.missingUriChecksumCount > 0 && (
         <div
@@ -530,12 +554,12 @@ export function SyncPanel({
               检测到云端有 {connection.missingUriChecksumCount} 条登录缺少 URI 校验（uriChecksum）
             </div>
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4, lineHeight: 1.55 }}>
-              新版 Bitwarden 客户端需要 <span className="mono">uriChecksum</span> 才会正常显示网址（Website URI）。无需逐条重新编辑，点击右侧按钮即可一键批量补齐并自动写前 0600 备份。
+              新版 Bitwarden 客户端需要 <span className="mono">uriChecksum</span> 才会正常显示网址（Website URI）。无需逐条重新编辑，输入独立备份口令后，先保存加密快照，再批量补齐。
             </div>
           </div>
           <button
             className="btn btn-primary btn-sm"
-            onClick={() => void handleRepairUriChecksums()}
+            onClick={() => setBackupAction("repair")}
             disabled={busy}
           >
             <Wrench size={13} />
@@ -690,7 +714,7 @@ export function SyncPanel({
             {lastWriteback.trashedCount}
           </div>
           <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5, wordBreak: "break-all" }}>
-            写前 0600 原始快照备份已保存至：
+            写前加密快照已保存至：
             <span className="mono" style={{ color: "#7dd3fc" }}>
               {" "}
               {lastWriteback.backupPath}
@@ -819,7 +843,7 @@ export function SyncPanel({
                   <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                     <HardDrive size={15} color="#38bdf8" />
                     <span style={{ color: "var(--text-secondary)" }}>
-                      写前 0600 强制快照备份目录：
+                      写前加密快照目录：
                       <span className="mono" style={{ color: "var(--text-primary)" }}>
                         {" "}
                         {backupDir ?? "默认应用数据目录/presync-backups"}
@@ -866,7 +890,7 @@ export function SyncPanel({
                   <button
                     className="btn btn-primary"
                     disabled={busy || !confirmed || diffPlan.duplicateServerRefs.length > 0}
-                    onClick={handleExecuteWriteback}
+                    onClick={() => setBackupAction("write")}
                   >
                     <CloudUpload size={15} />
                     {busy ? "正在备份并加密回写..." : "确认安全回写同步"}
@@ -956,4 +980,42 @@ function DiffSection({
       </div>
     </div>
   );
+}
+
+function BackupPrompt({ dir, action, choose, cancel, submit }: {
+  dir: string | null;
+  action: "repair" | "write";
+  choose: () => void;
+  cancel: () => void;
+  submit: (password: string) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [error, setError] = useState("");
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  const label = action === "repair" ? "修复网址校验" : "回写服务器";
+  return <dialog ref={dialog} className="organize local-vault" aria-labelledby="backup-title" onCancel={cancel}>
+    <h2 id="backup-title"><ShieldCheck size={19} />{label}前保存加密快照</h2>
+    <span>请设置独立口令，每次操作需输入，遗失无法找回。备份失败将停止写入。每个目录按账号保留最近 10 份自动快照。</span>
+    <div style={{ overflowWrap: "anywhere" }}>{dir ?? "默认应用数据目录/presync-backups"}</div>
+    <button className="btn btn-sm" onClick={choose}>更改备份目录</button>
+    <form onSubmit={event => {
+      event.preventDefault();
+      const data = new FormData(event.currentTarget);
+      const password = String(data.get("password") ?? "");
+      if (Array.from(password.trim()).length < 12 || password !== data.get("confirm")) {
+        setError("请使用至少 12 个字符的口令，并确保两次输入一致。");
+        return;
+      }
+      event.currentTarget.reset();
+      submit(password);
+    }}>
+      <input className="input" name="password" type="password" autoComplete="off" required aria-label="快照口令" placeholder="独立备份口令，至少 12 个字符" />
+      <input className="input" name="confirm" type="password" autoComplete="off" required aria-label="确认快照口令" placeholder="再次输入备份口令" />
+      {error && <div role="alert">{error}</div>}
+      <div className="organize-actions">
+        <button className="btn" type="button" onClick={cancel}>取消</button>
+        <button className="btn btn-primary">备份并{label}</button>
+      </div>
+    </form>
+  </dialog>;
 }

@@ -21,6 +21,24 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySummary {
+    pub token: String,
+    pub last_used_date: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BatchOrganizeEdit {
+    pub id: String,
+    pub old_folder: Option<String>,
+    pub old_favorite: bool,
+    pub old_revision: Option<String>,
+    pub folder: String,
+    pub favorite: bool,
+}
+
 const MAX_UNDO_DEPTH: usize = 30;
 
 #[derive(Clone)]
@@ -386,14 +404,49 @@ impl VaultSession {
         true
     }
 
-    pub fn reveal_item_secret(&self, item_id: &str) -> Option<RevealedSecretDto> {
+    pub fn reveal_item_secret(&self, item_id: &str, for_edit: bool) -> Option<RevealedSecretDto> {
         let item = self.logins.iter().find(|l| l.id == item_id)?;
         Some(RevealedSecretDto {
             id: item.id.clone(),
             password: item.password.as_str().to_string(),
-            totp: item.totp.as_ref().map(|t| t.as_str().to_string()),
+            totp: item.totp.as_ref().filter(|_| for_edit).map(|t| t.as_str().to_string()),
             notes: item.notes.as_ref().map(|n| n.as_str().to_string()),
         })
+    }
+
+    fn history_token(&self, item_id: &str, index: usize, entry: &PasswordHistoryEntry) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.session_salt);
+        hash.update(b"history");
+        hash.update(item_id.as_bytes());
+        hash.update(index.to_be_bytes());
+        hash.update(entry.password.as_str().as_bytes());
+        hex_encode(&hash.finalize())
+    }
+
+    pub fn history_summaries(&self, item_id: &str) -> Result<Vec<HistorySummary>, String> {
+        let item = self.logins.iter().find(|l| l.id == item_id).ok_or("未找到该条目")?;
+        let mut entries: Vec<_> = item.password_history.iter().enumerate()
+            .filter(|(_, entry)| !entry.password.is_empty())
+            .map(|(index, entry)| {
+                let date = chrono::DateTime::parse_from_rfc3339(&entry.last_used_date).ok();
+                let summary = HistorySummary {
+                    token: self.history_token(item_id, index, entry),
+                    last_used_date: date.map(|d| d.to_rfc3339()),
+                };
+                (date, summary)
+            })
+            .collect();
+        entries.sort_by_key(|(date, _)| std::cmp::Reverse(*date));
+        Ok(entries.into_iter().map(|(_, summary)| summary).collect())
+    }
+
+    pub fn history_password(&self, item_id: &str, token: &str) -> Result<SecretString, String> {
+        self.logins.iter().find(|l| l.id == item_id)
+            .and_then(|item| item.password_history.iter().enumerate()
+                .find(|(i, entry)| !entry.password.is_empty() && self.history_token(item_id, *i, entry) == token))
+            .map(|(_, entry)| entry.password.clone())
+            .ok_or_else(|| "历史记录已变更，请重新打开条目".into())
     }
 
     pub fn get_item_password(&self, item_id: &str) -> Option<SecretString> {
@@ -444,6 +497,95 @@ impl VaultSession {
         Ok(count)
     }
 
+    /// Validate the entire preview before touching either the vault or its undo stack.
+    pub fn organize_items(&mut self, edits: Vec<BatchOrganizeEdit>) -> Result<usize, String> {
+        let positions: HashMap<_, _> = self.logins.iter().enumerate()
+            .map(|(i, item)| (item.id.as_str(), i)).collect();
+        let mut seen = HashSet::new();
+        let mut changes = Vec::new();
+        for edit in edits {
+            let &index = positions.get(edit.id.as_str()).ok_or("条目已移除，请重新选择")?;
+            let item = &self.logins[index];
+            if !seen.insert(index) || item.folder_name != edit.old_folder
+                || item.favorite != edit.old_favorite || item.revision_date != edit.old_revision
+            {
+                return Err("预览已过期或条目重复，请重新选择".into());
+            }
+            let folder = if edit.folder.is_empty() { None } else { Some(edit.folder) };
+            if folder != item.folder_name && folder.as_deref().is_some_and(|name| {
+                name.trim() != name || name.chars().any(char::is_control)
+            }) {
+                return Err("文件夹名称含有首尾空格或控制字符".into());
+            }
+            if folder != item.folder_name || edit.favorite != item.favorite {
+                changes.push((index, folder, edit.favorite));
+            }
+        }
+        let count = changes.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        self.push_checkpoint();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        for (index, folder, favorite) in changes {
+            let item = &mut self.logins[index];
+            if item.folder_name != folder {
+                item.folder_id = None;
+                item.folder_name = folder;
+            }
+            item.favorite = favorite;
+            item.revision_date = Some(now.clone());
+        }
+        Ok(count)
+    }
+
+    fn replace_password(item: &mut VaultLoginItem, new_pwd: SecretString) {
+        let old_pwd = item.password.clone();
+        let pwd_changed = old_pwd.as_str() != new_pwd.as_str();
+        if !old_pwd.is_empty() && pwd_changed {
+            // Retire the previous password now, even if it was used earlier in a rotation.
+            item.password_history.retain(|h| h.password.as_str() != old_pwd.as_str());
+            item.password_history.insert(0, PasswordHistoryEntry {
+                last_used_date: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                password: old_pwd,
+            });
+            normalize_password_history(item);
+        }
+        if pwd_changed && !new_pwd.is_empty() {
+            item.raw_login_extra.insert(
+                "passwordRevisionDate".to_string(),
+                serde_json::Value::String(
+                    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                ),
+            );
+        }
+        item.password = new_pwd;
+    }
+
+    pub(crate) fn restore_field(&mut self, index: usize, old: &VaultLoginItem, field: crate::versions::Field) {
+        use crate::versions::Field;
+        self.push_checkpoint();
+        let item = &mut self.logins[index];
+        match field {
+            Field::Password => Self::replace_password(item, old.password.clone()),
+            Field::Totp => {
+                item.totp = old.totp.clone();
+                item.normalized_totp_secret = old.normalized_totp_secret.clone();
+            }
+            Field::Username => {
+                item.username = old.username.clone();
+                item.normalized_username = old.normalized_username.clone();
+            }
+            Field::Notes => item.notes = old.notes.clone(),
+            Field::Folder => {
+                item.folder_name = old.folder_name.clone();
+                item.folder_id = None;
+            }
+            Field::Favorite => item.favorite = old.favorite,
+        }
+        item.revision_date = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    }
+
     /// Updates a single login item by ID, pushing an undo checkpoint first.
     /// Recomputes normalized site/username/TOTP and archives replaced non-empty passwords.
     pub fn update_item(
@@ -467,35 +609,7 @@ impl VaultSession {
         item.normalized_username = normalize_username(&item.username);
 
         if let Some(new_pwd) = patch.password.take() {
-            let old_pwd = item.password.as_str().to_string();
-            let pwd_changed = old_pwd != new_pwd;
-            if !old_pwd.is_empty() && pwd_changed {
-                let already_in_history = item
-                    .password_history
-                    .iter()
-                    .any(|h| h.password.as_str() == old_pwd);
-                if !already_in_history {
-                    item.password_history.push(PasswordHistoryEntry {
-                        last_used_date: item
-                            .revision_date
-                            .clone()
-                            .unwrap_or_else(|| {
-                                Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-                            }),
-                        password: SecretString::from(old_pwd),
-                    });
-                    normalize_password_history(item);
-                }
-            }
-            if pwd_changed && !new_pwd.is_empty() {
-                item.raw_login_extra.insert(
-                    "passwordRevisionDate".to_string(),
-                    serde_json::Value::String(
-                        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    ),
-                );
-            }
-            item.password = SecretString::from(new_pwd);
+            Self::replace_password(item, SecretString::from(new_pwd));
         }
 
         if let Some(new_totp) = patch.totp.take() {
@@ -623,8 +737,8 @@ impl VaultSession {
         (affected_indices.len(), total_uris)
     }
 
-    /// Records the outcome of a server writeback: stamps newly assigned server cipher IDs and
-    /// folder IDs onto local items, then drops all undo checkpoints.
+    /// Records the outcome of a server writeback: stamps newly assigned server cipher IDs,
+    /// folder IDs and returned revision dates onto local items, then drops all undo checkpoints.
     ///
     /// Why the undo stack must go: checkpoints were captured before the write, so they lack the
     /// new server IDs and still contain items that were just moved to the server Trash (whose
@@ -636,6 +750,7 @@ impl VaultSession {
         &mut self,
         assigned: &[(String, String, Option<String>)],
         folder_updates: &[(String, Option<String>)],
+        server_revisions: &HashMap<String, String>,
     ) {
         for (local_id, server_id, folder_id) in assigned {
             if let Some(item) = self.logins.iter_mut().find(|l| &l.id == local_id) {
@@ -646,6 +761,11 @@ impl VaultSession {
         for (local_id, folder_id) in folder_updates {
             if let Some(item) = self.logins.iter_mut().find(|l| &l.id == local_id) {
                 item.folder_id = folder_id.clone();
+            }
+        }
+        for item in &mut self.logins {
+            if let Some(revision) = server_revisions.get(&item.id) {
+                item.revision_date = Some(revision.clone());
             }
         }
         self.undo_stack.clear();
@@ -698,6 +818,7 @@ impl VaultSession {
         let mut to_remove: HashSet<usize> = HashSet::new();
         let mut merged_count = 0usize;
 
+        let merged_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         for (_, indices) in groups {
             if indices.len() < 2 {
                 continue;
@@ -715,6 +836,7 @@ impl VaultSession {
 
             merged_count += loser_items.len();
             merge_into_winner(&mut self.logins[winner_idx], &loser_items, false);
+            self.logins[winner_idx].revision_date = Some(merged_at.clone());
         }
 
         if !to_remove.is_empty() {
@@ -787,6 +909,10 @@ impl VaultSession {
         let chosen_name = self.logins[name_idx].name.clone();
         let chosen_username = self.logins[username_idx].username.clone();
         let chosen_password = self.logins[password_idx].password.clone();
+        let chosen_revision = self.logins[password_idx]
+            .raw_login_extra
+            .get("passwordRevisionDate")
+            .cloned();
         let chosen_totp = totp_idx.map(|i| {
             (
                 self.logins[i].totp.clone(),
@@ -820,6 +946,11 @@ impl VaultSession {
             winner.username = chosen_username;
             winner.normalized_username = normalize_username(&winner.username);
             winner.password = chosen_password;
+            if let Some(date) = chosen_revision {
+                winner.raw_login_extra.insert("passwordRevisionDate".into(), date);
+            } else {
+                winner.raw_login_extra.remove("passwordRevisionDate");
+            }
 
             if let Some((t_val, t_norm)) = chosen_totp {
                 winner.totp = t_val;
@@ -884,6 +1015,8 @@ impl VaultSession {
                 merge_into_winner(winner, &loser_items, true);
             }
 
+            winner.revision_date =
+                Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
             let (sk, sd) = normalize_site(&winner.uris, &winner.name);
             winner.site_key = sk;
             winner.site_display = sd;
@@ -970,10 +1103,10 @@ impl VaultSession {
 
     /// Builds a complete masked snapshot safe to transmit to the WebView.
     pub fn build_snapshot(&self) -> VaultSnapshotDto {
-        let source_labels: HashMap<&str, &str> = self
+        let sources: HashMap<&str, &ImportSource> = self
             .sources
             .iter()
-            .map(|s| (s.id.as_str(), s.label.as_str()))
+            .map(|s| (s.id.as_str(), s))
             .collect();
 
         let evaluations = self.evaluate_all_passwords();
@@ -983,10 +1116,21 @@ impl VaultSession {
             .iter()
             .enumerate()
             .map(|(i, item)| {
-                let label = source_labels
-                    .get(item.source_id.as_str())
-                    .copied()
-                    .unwrap_or("未知来源");
+                let source = sources.get(item.source_id.as_str());
+                let label = source.map_or("未知来源", |s| s.label.as_str());
+                // A pull regenerates local IDs. Scope the opaque pin to the cloud account
+                // and session so matching server IDs in another vault never share a pin.
+                let pin_key = source.and_then(|s| s.cloud_account.as_deref())
+                    .zip(item.original_id.as_deref())
+                    .map(|(account, id)| {
+                        let mut hash = Sha256::new();
+                        hash.update(self.session_salt);
+                        hash.update(b"vault-pin");
+                        hash.update(account.len().to_be_bytes());
+                        hash.update(account.as_bytes());
+                        hash.update(id.as_bytes());
+                        hex_encode(&hash.finalize())
+                    });
                 let score = evaluations[i].as_ref().map(|e| e.score);
                 let pwd_fp = if item.password.is_empty() {
                     None
@@ -1008,7 +1152,7 @@ impl VaultSession {
                         }
                     })
                     .collect();
-                to_masked_dto(item, label, score, pwd_fp, passkeys)
+                to_masked_dto(item, label, score, pwd_fp, passkeys, pin_key)
             })
             .collect();
 
@@ -2011,6 +2155,7 @@ pub fn merge_into_winner(
         // Adopt non-empty password if winner was Passkey-only (empty password)
         if winner.password.is_empty() && !other.password.is_empty() {
             winner.password = other.password.clone();
+            winner.raw_login_extra.remove("passwordRevisionDate");
         }
 
         // Adopt folder if winner lacks one
@@ -2044,8 +2189,11 @@ pub fn merge_into_winner(
             }
         }
 
-        // Preserve `passwordRevisionDate` and `autofillOnPageLoad` if winner lacks them
+        // A different password cannot supply the selected password’s revision date.
         for key in ["passwordRevisionDate", "autofillOnPageLoad"] {
+            if key == "passwordRevisionDate" && winner.password.as_str() != other.password.as_str() {
+                continue;
+            }
             if !winner.raw_login_extra.contains_key(key) {
                 if let Some(v) = other.raw_login_extra.get(key) {
                     if !v.is_null() {
@@ -2328,8 +2476,10 @@ fn to_masked_dto(
     strength_score: Option<u8>,
     password_fingerprint: Option<String>,
     passkeys: Vec<PasskeySummaryDto>,
+    pin_key: Option<String>,
 ) -> MaskedItemDto {
     MaskedItemDto {
+        pin_key,
         id: item.id.clone(),
         source_id: item.source_id.clone(),
         source_label: source_label.to_string(),
@@ -2354,6 +2504,13 @@ fn to_masked_dto(
         folder_name: item.folder_name.clone(),
         favorite: item.favorite,
         revision_date: item.revision_date.clone(),
+        creation_date: item.creation_date.clone(),
+        password_revision_date: item
+            .raw_login_extra
+            .get("passwordRevisionDate")
+            .and_then(serde_json::Value::as_str)
+            .filter(|date| !item.password.is_empty() && chrono::DateTime::parse_from_rfc3339(date).is_ok())
+            .map(str::to_owned),
         strength_score,
     }
 }
@@ -2495,6 +2652,8 @@ GitHub,https://www.github.com/session,alice@example.com,Str0ng!Unique#Password99
         assert_eq!(session.logins.len(), 1);
 
         let winner = &session.logins[0];
+        assert!(winner.revision_date.is_some());
+        assert_ne!(winner.revision_date.as_deref(), Some("2026-01-01T00:00:00Z"));
         // Winner must keep Passkey, upgrade TOTP to otpauth://, keep both URIs, merge both notes
         assert_eq!(winner.fido2_credentials.len(), 1);
         assert_eq!(winner.uris.len(), 2);
@@ -2549,6 +2708,7 @@ Example,https://m.example.com,USER@test.com,NewPass#333!VeryStrong,Note C,\n";
         assert_eq!(session.logins.len(), 1);
 
         let winner = &session.logins[0];
+        assert!(winner.revision_date.is_some());
         assert_eq!(winner.password.as_str(), "NewPass#333!VeryStrong");
         // Absorbed TOTP from s2, all 3 URIs, and archived both old passwords into password_history
         assert!(winner.totp.is_some());
@@ -2785,6 +2945,54 @@ id.tvb.com,https://id.tvb.com,,TvbPass!22,,\n";
     }
 
     #[test]
+    fn cloud_pins_survive_local_id_rotation_but_are_account_scoped() {
+        let mut session = VaultSession::new();
+        session.add_parsed_file(parse_csv_str(
+            "Title,URL,Username,Password,Notes,OTPAuth\nA,https://a.test,user,pass1,,\n",
+            SourceKind::AppleCsv, "s", "pins.csv", true,
+        ).unwrap());
+        session.logins[0].original_id = Some("remote".into());
+        assert!(session.build_snapshot().items[0].pin_key.is_none());
+        session.sources[0].cloud_account = Some("account-a".into());
+        let key = session.build_snapshot().items[0].pin_key.clone().unwrap();
+        session.logins[0].id = "new-id".into();
+        assert_eq!(session.build_snapshot().items[0].pin_key.as_ref(), Some(&key));
+        session.sources[0].cloud_account = Some("account-b".into());
+        assert_ne!(session.build_snapshot().items[0].pin_key.as_ref(), Some(&key));
+    }
+
+    #[test]
+    fn organize_items_is_atomic_and_undoes_as_one_step() {
+        let mut session = VaultSession::new();
+        session.add_parsed_file(parse_csv_str(
+            "Title,URL,Username,Password,Notes,OTPAuth\nA,https://a.test,user,pass1,,\nB,https://b.test,user,pass2,,\nC,https://c.test,user,pass3,,\n",
+            SourceKind::AppleCsv, "s", "batch.csv", true,
+        ).unwrap());
+        let ids: Vec<_> = session.logins.iter().map(|i| i.id.clone()).collect();
+        let edit = |index: usize, folder: &str, favorite: bool| BatchOrganizeEdit {
+            id: ids[index].clone(), old_folder: None, old_favorite: false, old_revision: None,
+            folder: folder.into(), favorite,
+        };
+        assert_eq!(session.organize_items(vec![edit(0, "", false)]).unwrap(), 0);
+        assert!(session.organize_items(vec![edit(0, "A", true), edit(0, "B", false)]).is_err());
+        assert!(session.organize_items(vec![edit(0, "A", true), edit(1, " ", false)]).is_err());
+        assert!(session.undo_stack.is_empty());
+        assert!(!session.logins[0].favorite);
+        assert_eq!(session.organize_items(vec![edit(0, "Work", true), edit(1, "", true), edit(2, "", false)]).unwrap(), 2);
+        assert_eq!(session.undo_stack.len(), 1);
+        assert!(session.logins[0].favorite && session.logins[1].favorite);
+        assert_eq!(session.logins[0].folder_name.as_deref(), Some("Work"));
+        assert!(session.logins[0].revision_date.is_some());
+        assert_eq!(session.logins[0].revision_date, session.logins[1].revision_date);
+        assert!(session.logins[2].revision_date.is_none());
+        assert!(session.logins[0].password_history.is_empty());
+        assert!(session.organize_items(vec![edit(2, "A", true), edit(1, "", false)]).is_err());
+        assert!(!session.logins[2].favorite);
+        assert!(session.undo());
+        assert!(session.logins.iter().all(|i| !i.favorite && i.folder_name.is_none() && i.revision_date.is_none()));
+    }
+
+    #[test]
     fn test_update_and_delete_item_with_undo_and_password_history() {
         let csv = "Title,URL,Username,Password,Notes,OTPAuth\n\
 GitHub,https://github.com,alice,OldWeakPass1,Initial note,\n";
@@ -2825,6 +3033,19 @@ GitHub,https://github.com,alice,OldWeakPass1,Initial note,\n";
         assert!(edited.totp.is_some());
         assert_eq!(edited.folder_name.as_deref(), Some("Engineering"));
         assert!(edited.favorite);
+        let snapshot = session.build_snapshot();
+        let masked = find_masked(&snapshot, &id);
+        assert!(masked.password_revision_date.is_some());
+        assert!(session.reveal_item_secret(&id, false).unwrap().totp.is_none());
+        assert!(session.reveal_item_secret(&id, true).unwrap().totp.is_some());
+        assert!(masked.creation_date.is_none());
+
+        let history = session.history_summaries(&id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(!serde_json::to_string(&history).unwrap().contains("OldWeakPass1"));
+        assert_eq!(session.history_password(&id, &history[0].token).unwrap().as_str(), "OldWeakPass1");
+        assert!(session.history_password("other", &history[0].token).is_err());
+        assert!(session.history_password(&id, "invalid").is_err());
 
         // Delete item -> 0 logins, Undo -> restores edited item, Undo again -> restores original
         session.delete_item(&id).unwrap();
@@ -2864,9 +3085,11 @@ Figma,https://figma.com,bob,AnotherPass!789,,\n";
                 Some("f-1".to_string()),
             )],
             &[],
+            &HashMap::from([(local_id.clone(), "2026-01-01T00:00:00Z".to_string())]),
         );
 
         let item = session.logins.iter().find(|l| l.id == local_id).unwrap();
+        assert_eq!(item.revision_date.as_deref(), Some("2026-01-01T00:00:00Z"));
         assert_eq!(item.original_id.as_deref(), Some("srv-new"));
         assert_eq!(item.folder_id.as_deref(), Some("f-1"));
         // Checkpoints predate the server write (no server IDs); undoing into them would make the
@@ -2970,12 +3193,14 @@ GitHub,https://github.com,alice,password,,\n";
             "items": [
                 {
                     "id": "tvb-old",
+                    "creationDate": "2024-01-01T00:00:00Z",
                     "type": 1,
                     "name": "member.tvb.com",
                     "revisionDate": "2025-01-01T00:00:00Z",
                     "login": {
                         "uris": [{ "uri": "https://member.tvb.com" }],
                         "username": "alice@gmail.com",
+                        "passwordRevisionDate": "2025-01-01T00:00:00Z",
                         "password": "OldPassword#111"
                     }
                 },
@@ -2987,6 +3212,7 @@ GitHub,https://github.com,alice,password,,\n";
                     "login": {
                         "uris": [{ "uri": "https://id.tvb.com/reset" }],
                         "username": "",
+                        "passwordRevisionDate": "2026-05-01T00:00:00Z",
                         "password": "BrandNewResetPassword#999",
                         "fido2Credentials": [{ "credentialId": "cred-tvb-1" }]
                     }
@@ -3036,6 +3262,10 @@ GitHub,https://github.com,alice,password,,\n";
         assert_eq!(removed, 1);
         assert_eq!(session.logins.len(), 1);
         let merged = &session.logins[0];
+        let snapshot = session.build_snapshot();
+        let masked = find_masked(&snapshot, &merged.id);
+        assert_eq!(masked.creation_date.as_deref(), Some("2024-01-01T00:00:00Z"));
+        assert_eq!(masked.password_revision_date.as_deref(), Some("2026-05-01T00:00:00Z"));
         assert_eq!(merged.original_id.as_deref(), Some("tvb-old"));
         assert_eq!(merged.name, "member.tvb.com");
         assert_eq!(merged.username, "alice@gmail.com");

@@ -6,6 +6,7 @@ import {
   FileUp,
   Globe,
   LayoutDashboard,
+  Library,
   Lock,
   Shield,
   ShieldAlert,
@@ -29,11 +30,13 @@ import {
   syncGetStatus,
   undoLastAction,
   updateItem,
+  organizeItems,
   upgradeAllItemsToHttps,
   upgradeItemToHttps,
 } from "./api";
 import type {
   ActiveTab,
+  BatchOrganizeEdit,
   ConflictGroupDto,
   ConflictMergeSelection,
   MaskedItemDto,
@@ -46,6 +49,10 @@ import { OverviewView } from "./components/OverviewView";
 import { ImportPanel } from "./components/ImportPanel";
 import { SyncPanel } from "./components/SyncPanel";
 import { ConflictsDiffView } from "./components/ConflictsDiffView";
+import type { VaultPreferences } from "./vaultBrowser";
+import { SessionGate, type SessionControls } from "./components/SessionGate";
+import { LocalVault } from "./components/LocalVault";
+import { VaultBrowser } from "./components/VaultBrowser";
 import { SiteClustersView } from "./components/SiteClustersView";
 import { SecurityAuditView } from "./components/SecurityAuditView";
 import { ItemEditModal } from "./components/ItemEditModal";
@@ -82,6 +89,7 @@ const DISCONNECTED_SYNC: SyncConnectionStatusDto = {
   email: "",
   lastSyncedAt: null,
   pulledLoginCount: 0,
+  pullActivity: null,
   orgSkippedCount: 0,
   undecryptableSkippedCount: 0,
   firstDecryptError: null,
@@ -95,6 +103,17 @@ interface ToastState {
 }
 
 export function App() {
+  const [preferences, setPreferences] = useState<VaultPreferences>({ pins: [], groups: [] });
+  return <SessionGate>{controls =>
+    <Workspace controls={controls} preferences={preferences} setPreferences={setPreferences} />
+  }</SessionGate>;
+}
+
+function Workspace({ controls, preferences, setPreferences }: {
+  controls: SessionControls;
+  preferences: VaultPreferences;
+  setPreferences: (next: VaultPreferences) => void;
+}) {
   const [tab, setTab] = useState<ActiveTab>("overview");
   const [snapshot, setSnapshot] = useState<VaultSnapshotDto>(EMPTY_SNAPSHOT);
   const [snapshotVersion, setSnapshotVersion] = useState(0);
@@ -102,7 +121,9 @@ export function App() {
     useState<SyncConnectionStatusDto>(DISCONNECTED_SYNC);
   const [editingItem, setEditingItem] = useState<MaskedItemDto | null>(null);
   const [manualMergeIds, setManualMergeIds] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [working, setBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const busy = working || syncBusy;
   const [scanningBreaches, setScanningBreaches] = useState(false);
 
   const allLogins = useMemo(
@@ -305,6 +326,13 @@ export function App() {
     [runAction, applySnapshot, notify]
   );
 
+  const handleOrganize = useCallback(async (edits: BatchOrganizeEdit[]) => {
+    const next = await runAction(() => organizeItems(edits), { rethrow: true });
+    if (!next) return;
+    applySnapshot(next);
+    notify(`已整理 ${edits.length} 条登录记录，可一次撤销`, "success");
+  }, [applySnapshot, notify, runAction]);
+
   const handleDeleteItem = useCallback(
     async (item: MaskedItemDto) => {
       const next = await runAction(() => deleteItem(item.id));
@@ -337,6 +365,7 @@ export function App() {
     if (next === undefined) return;
     applySnapshot(next);
     setSyncConn(DISCONNECTED_SYNC);
+    setPreferences({ pins: [], groups: [] });
     setManualMergeIds([]);
     setEditingItem(null);
     notify("已擦除 Rust 后端敏感内存、云端密钥并重置当前会话", "success");
@@ -419,8 +448,22 @@ export function App() {
     snapshot.audit.breachedItems.length +
     snapshot.audit.unsecuredItems.length;
 
+  useEffect(() => {
+    if (editingItem || busy || !allLogins.length || (tab !== "overview" && tab !== "vault")) return;
+    function shortcut(e: KeyboardEvent) {
+      if (document.querySelector("dialog[open]")) return;
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "k") return;
+      e.preventDefault();
+      setTab("vault");
+      document.querySelector<HTMLInputElement>("#vault-search")?.select();
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [tab, editingItem, busy, allLogins.length]);
+
   const pageTitle: Record<ActiveTab, string> = {
     overview: "工作台概览",
+    vault: "密码库",
     import: "多源密码库导入",
     sync: "云端直连同步",
     conflicts: "重复与冲突合并",
@@ -441,7 +484,7 @@ export function App() {
           </div>
         </div>
 
-        <nav className="nav-list">
+        <nav className="nav-list" inert={syncBusy}>
           <button
             className={`nav-item ${tab === "overview" ? "active" : ""}`}
             onClick={() => setTab("overview")}
@@ -450,6 +493,17 @@ export function App() {
               <LayoutDashboard size={16} />
               概览
             </span>
+          </button>
+
+          <button
+            className={`nav-item ${tab === "vault" ? "active" : ""}`}
+            onClick={() => setTab("vault")}
+          >
+            <span className="nav-item-left">
+              <Library size={16} />
+              密码库
+            </span>
+            {allLogins.length > 0 && <span className="nav-badge">{allLogins.length}</span>}
           </button>
 
           <button
@@ -533,6 +587,11 @@ export function App() {
         </nav>
 
         <div className="sidebar-footer">
+          <LocalVault {...controls}
+            canSave={snapshot.totalLoginItems + snapshot.nonLoginCount > 0}
+            canOpen={!syncConn.connected && !snapshot.sources.length}
+            onOpen={next => { applySnapshot(next); setTab(next.totalLoginItems ? "vault" : "overview"); }}
+            busy={busy} notify={notify} />
           <div className="security-pill">
             <Lock size={13} />
             {syncConn.connected
@@ -587,12 +646,28 @@ export function App() {
               }
             >
               <Download size={14} />
-              导出 Bitwarden JSON
+              导出明文 JSON
             </button>
           </div>
         </header>
 
-        <div className="content-scroll">
+        <div className="content-scroll" key={tab}>
+          {tab === "vault" && (
+            <VaultBrowser
+              preferences={preferences}
+              onPreferences={setPreferences}
+              duplicates={snapshot.exactDuplicateGroups}
+              audit={snapshot.audit}
+              onOrganize={handleOrganize}
+              items={allLogins}
+              onEdit={setEditingItem}
+              onNotify={notify}
+              onImport={() => setTab("import")}
+              onSync={() => setTab("sync")}
+              busy={busy}
+            />
+          )}
+
           {tab === "overview" && (
             <OverviewView
               snapshot={snapshot}
@@ -617,6 +692,7 @@ export function App() {
 
           {tab === "sync" && (
             <SyncPanel
+              busy={busy} setBusy={setSyncBusy}
               connection={syncConn}
               snapshotVersion={snapshotVersion}
               onConnectionChange={setSyncConn}
@@ -673,6 +749,7 @@ export function App() {
       </main>
 
       <ItemEditModal
+        key={editingItem?.id}
         item={editingItem}
         onClose={() => setEditingItem(null)}
         onSave={handleSaveEditedItem}

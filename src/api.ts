@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   ConflictMergeSelection,
+  BatchOrganizeEdit,
   ExportSummaryDto,
   LoginResponseDto,
   MaskedItemDto,
@@ -248,14 +249,14 @@ export async function deleteItems(itemIds: string[]): Promise<VaultSnapshotDto> 
 }
 
 export async function revealItemSecret(
-  itemId: string
+  itemId: string, forEdit = false
 ): Promise<RevealedSecretDto> {
-  return invoke<RevealedSecretDto>("reveal_item_secret", { itemId });
+  return invoke<RevealedSecretDto>("reveal_item_secret", { itemId, forEdit });
 }
 
 export async function copyItemSecret(
   itemId: string,
-  field: "password" | "totp"
+  field: "username" | "password"
 ): Promise<number> {
   return invoke<number>("copy_item_secret", { itemId, field });
 }
@@ -321,18 +322,18 @@ export async function syncPreviewDiff(): Promise<SyncDiffPlanDto> {
 }
 
 export async function syncExecuteWriteback(
-  backupDir: string | null
+  backupDir: string | null, backupPassword: string
 ): Promise<SyncWritebackResponseDto> {
   return invokeWithSnapshot<SyncWritebackResponseDto>("sync_execute_writeback", {
-    backupDir,
+    backupDir, backupPassword,
   });
 }
 
 export async function syncRepairUriChecksums(
-  backupDir: string | null
+  backupDir: string | null, backupPassword: string
 ): Promise<SyncWritebackResponseDto> {
   return invokeWithSnapshot<SyncWritebackResponseDto>("sync_repair_uri_checksums", {
-    backupDir,
+    backupDir, backupPassword,
   });
 }
 
@@ -350,3 +351,86 @@ export async function syncRestoreTrash(
 export async function syncDisconnect(): Promise<SyncConnectionStatusDto> {
   return invoke<SyncConnectionStatusDto>("sync_disconnect");
 }
+
+export interface HistorySummary {
+  token: string;
+  lastUsedDate: string | null;
+}
+
+export function passwordHistory(itemId: string) {
+  return invoke<HistorySummary[]>("password_history", { itemId });
+}
+
+export function revealHistoryPassword(itemId: string, token: string) {
+  return invoke<string>("reveal_history_password", { itemId, token });
+}
+
+export function copyHistoryPassword(itemId: string, token: string) {
+  return invoke<number>("copy_history_password", { itemId, token });
+}
+
+export function organizeItems(edits: BatchOrganizeEdit[]) {
+  return invokeSnapshot("organize_items", { edits });
+}
+
+export interface TotpCode {
+  value: string;
+  expiresAt: number;
+}
+
+export function showTotpCode(itemId: string) {
+  return invoke<TotpCode>("show_totp_code", { itemId });
+}
+
+export function copyTotpCode(itemId: string, expiresAt: number) {
+  return invoke<number>("copy_totp_code", { itemId, expiresAt });
+}
+
+export interface LockStatus {
+  locked: boolean;
+  available: boolean;
+  minutes: number;
+}
+
+export const lockStatus = () => invoke<LockStatus>("lock_status");
+export const lockNow = () => invoke<void>("lock_now");
+export const unlockSession = () => invoke<void>("unlock_session");
+export const sessionActivity = (minutes?: number) => invoke<void>("session_activity", { minutes });
+
+export async function pickLocalVault(write: boolean) {
+  const filters = [{ name: "VaultMerge 加密备份", extensions: ["vmvault"] }];
+  if (write) return save({ title: "保存加密备份", defaultPath: "VaultMerge.vmvault", filters });
+  const defaultPath = await invoke<string>("snapshot_directory").catch(() => undefined);
+  const file = await open({ title: "打开加密备份", defaultPath, filters, multiple: false, directory: false });
+  return typeof file === "string" ? file : null;
+}
+
+export const saveLocalVault = (path: string, password: string) =>
+  invoke<void>("save_local_vault", { path, password });
+
+export const openLocalVault = (path: string, password: string) =>
+  invokeSnapshot("open_local_vault", { path, password });
+
+export type VersionField = "password" | "totp" | "username" | "notes" | "folder" | "favorite";
+export interface VersionRow {
+  kind: "changed" | "backupOnly" | "currentOnly" | "ambiguous";
+  itemId: string | null;
+  revision: string | null;
+  name: string;
+  username: string;
+  site: string;
+  changes: string[];
+  warning: string | null;
+  fields: VersionField[];
+}
+export interface Comparison {
+  digest: string;
+  unchanged: number;
+  rows: VersionRow[];
+}
+export const compareSnapshot = (path: string, password: string) =>
+  invoke<Comparison>("compare_snapshot", { path, password });
+
+export const restoreSnapshotField = (path: string, password: string, request: {
+  digest: string; itemId: string; revision: string | null; field: VersionField;
+}) => invokeSnapshot("restore_snapshot_field", { path, password, request });

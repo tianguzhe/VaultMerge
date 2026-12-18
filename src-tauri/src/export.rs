@@ -283,7 +283,7 @@ pub fn write_bitwarden_export_file(
 /// `path`. A crash or full disk mid-write therefore never leaves a truncated export (or a
 /// half-overwritten earlier export) at `path`. The temp file is created with `0600` on Unix
 /// (`create_new` also refuses to follow a pre-planted symlink) and is removed on any failure.
-fn write_file_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

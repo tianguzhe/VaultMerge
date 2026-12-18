@@ -25,6 +25,7 @@ export interface PasskeySummaryDto {
 }
 
 export interface MaskedItemDto {
+  pinKey: string | null;
   id: string;
   sourceId: string;
   sourceLabel: string;
@@ -48,6 +49,8 @@ export interface MaskedItemDto {
   folderName: string | null;
   favorite: boolean;
   revisionDate: string | null;
+  creationDate: string | null;
+  passwordRevisionDate: string | null;
   strengthScore: number | null;
   isOrganizationItem: boolean;
 }
@@ -185,6 +188,7 @@ export interface UpdateItemPatch {
 
 export type ActiveTab =
   | "overview"
+  | "vault"
   | "import"
   | "sync"
   | "conflicts"
@@ -207,7 +211,21 @@ export interface TrashedCipherDto {
   deletedDate: string;
 }
 
+export interface PullActivity {
+  pulledAt: string;
+  incomplete: boolean;
+  entries: {
+    kind: "added" | "updated" | "trashed" | "missing" | "restored";
+    name: string;
+    username: string;
+    site: string;
+    changes: string[];
+    warning: string | null;
+  }[];
+}
+
 export interface SyncConnectionStatusDto {
+  pullActivity: PullActivity | null;
   connected: boolean;
   serverUrl: string;
   email: string;
@@ -266,6 +284,7 @@ export interface SyncDiffPlanDto {
   unchangedCount: number;
   orgSkippedCount: number;
   hasChanges: boolean;
+  pendingLocalChanges: number;
   /** Server ciphers referenced by several local items; writeback is refused while non-empty. */
   duplicateServerRefs: DuplicateServerRefDto[];
 }
@@ -353,4 +372,13 @@ export interface TotpImportApplySummaryDto {
 export interface TotpImportApplyResponseDto {
   summary: TotpImportApplySummaryDto;
   snapshot: VaultSnapshotDto;
+}
+
+export interface BatchOrganizeEdit {
+  id: string;
+  oldFolder: string | null;
+  oldFavorite: boolean;
+  oldRevision: string | null;
+  folder: string;
+  favorite: boolean;
 }

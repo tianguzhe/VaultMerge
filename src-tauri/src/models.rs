@@ -252,6 +252,7 @@ pub struct PasskeySummaryDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaskedItemDto {
+    pub pin_key: Option<String>,
     pub id: String,
     pub source_id: String,
     pub source_label: String,
@@ -275,6 +276,8 @@ pub struct MaskedItemDto {
     pub folder_name: Option<String>,
     pub favorite: bool,
     pub revision_date: Option<String>,
+    pub creation_date: Option<String>,
+    pub password_revision_date: Option<String>,
     pub strength_score: Option<u8>,
     pub is_organization_item: bool,
 }

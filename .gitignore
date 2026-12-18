@@ -29,3 +29,5 @@ Cargo.lock
 !src-tauri/capabilities/*.json
 *.csv
 *.1pux
+
+*.vmvault

@@ -1,3 +1,4 @@
+import { formatRevision } from "../recentItems";
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -1275,7 +1276,7 @@ function ItemCompareCard({
         <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
           修改时间：
           <span className="mono">
-            {item.revisionDate.slice(0, 19).replace("T", " ")}
+            {formatRevision(item.revisionDate)}
           </span>
         </div>
       )}
