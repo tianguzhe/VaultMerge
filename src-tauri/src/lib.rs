@@ -798,8 +798,9 @@ async fn unlock_session(app: AppHandle) -> Result<(), String> {
 #[tauri::command(async)]
 fn save_local_vault(path: PathBuf, password: String, state: State<'_, AppState>) -> Result<(), String> {
     let password = zeroize::Zeroizing::new(password);
-    let guard = state.lock_session()?;
-    local_vault::save(&guard, &path, &password)
+    // Release the session lock before the slow key derivation and file write.
+    let plaintext = local_vault::plaintext(&*state.lock_session()?)?;
+    local_vault::seal(plaintext, &path, &password)
 }
 
 #[tauri::command]

@@ -28,11 +28,13 @@ fn nonce(header: &[u8]) -> Nonce {
     Nonce::assume_unique_for_key(header[24..HEADER].try_into().unwrap())
 }
 
-pub fn save(session: &VaultSession, path: &Path, password: &str) -> Result<(), String> {
+/// Serializes a non-empty workspace for [`seal`]. Callers hold the session lock only for this
+/// step, so the slow Argon2 derivation and file write in `seal` do not block other commands.
+pub fn plaintext(session: &VaultSession) -> Result<Zeroizing<Vec<u8>>, String> {
     if session.logins.is_empty() && session.non_logins.is_empty() {
         return Err("当前密码库为空".into());
     }
-    save_snapshot(session, path, password)
+    serialize(session)
 }
 
 // Empty server baselines are valid when creating the first login.
@@ -41,6 +43,18 @@ pub(crate) fn save_snapshot(
     path: &Path,
     password: &str,
 ) -> Result<(), String> {
+    seal(serialize(session)?, path, password)
+}
+
+fn serialize(session: &VaultSession) -> Result<Zeroizing<Vec<u8>>, String> {
+    let (mut doc, _) = export::build_bitwarden_export_json(session);
+    let data = serde_json::to_vec(&doc);
+    zeroize_json_value(&mut doc);
+    Ok(Zeroizing::new(data.map_err(|_| "无法序列化密码库")?))
+}
+
+/// Encrypts serialized vault JSON and writes it atomically to a `.vmvault` file.
+pub fn seal(mut bytes: Zeroizing<Vec<u8>>, path: &Path, password: &str) -> Result<(), String> {
     if password.trim().chars().count() < 12 {
         return Err("备份口令至少需要 12 个字符".into());
     }
@@ -50,17 +64,13 @@ pub(crate) fn save_snapshot(
     {
         return Err("请使用 .vmvault 文件扩展名".into());
     }
+    if bytes.len() + HEADER + AES_256_GCM.tag_len() > MAX_BYTES as usize {
+        return Err("备份超过 256 MiB 上限".into());
+    }
     let mut header = [0u8; HEADER];
     header[..8].copy_from_slice(MAGIC);
     getrandom::getrandom(&mut header[8..]).map_err(|_| "无法生成安全随机数")?;
     let cipher = key(password, &header[8..24])?;
-    let (mut doc, _) = export::build_bitwarden_export_json(session);
-    let data = serde_json::to_vec(&doc);
-    zeroize_json_value(&mut doc);
-    let mut bytes = Zeroizing::new(data.map_err(|_| "无法序列化密码库")?);
-    if bytes.len() + HEADER + AES_256_GCM.tag_len() > MAX_BYTES as usize {
-        return Err("备份超过 256 MiB 上限".into());
-    }
     let tag = cipher
         .seal_in_place_separate_tag(nonce(&header), Aad::from(&header), &mut bytes)
         .map_err(|_| "加密备份失败")?;
@@ -128,8 +138,9 @@ mod tests {
             parsers::parse_bitwarden_json_str(input, "src", "test", true).unwrap(),
         );
         let pass = "only a test password";
-        assert!(save(&session, &path, "short").is_err());
-        save(&session, &path, pass).unwrap();
+        assert!(plaintext(&VaultSession::new()).is_err());
+        assert!(seal(plaintext(&session).unwrap(), &path, "short").is_err());
+        seal(plaintext(&session).unwrap(), &path, pass).unwrap();
         let first = std::fs::read(&path).unwrap();
         for value in [
             "test-name",
@@ -174,7 +185,7 @@ mod tests {
         assert_eq!(login.totp.as_ref().unwrap().as_str(), "JBSWY3DPEHPK3PXP");
         assert_eq!(parsed.non_logins.len(), 1);
         assert!(read(&path, "wrong").is_err());
-        save(&session, &path, pass).unwrap();
+        seal(plaintext(&session).unwrap(), &path, pass).unwrap();
         let mut second = std::fs::read(&path).unwrap();
         assert_ne!(first, second);
         second[HEADER] ^= 1;

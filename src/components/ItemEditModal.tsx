@@ -209,7 +209,7 @@ export function ItemEditModal({
 
   return (
     <dialog ref={dialog} className="modal-panel" aria-labelledby="edit-title"
-      onCancel={event => event.preventDefault()}>
+      onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
       <div className="edit-content">
         <div
           style={{

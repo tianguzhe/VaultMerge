@@ -192,7 +192,8 @@ function Workspace({ controls, preferences, setPreferences }: {
   /**
    * Runs a backend action under the shared busy flag and shows failures as an error toast.
    * Resolves to the action's result, or `undefined` if it failed (already reported).
-   * `rethrow` lets callers such as the edit modal keep the dialog open on failure.
+   * `rethrow` lets callers such as the edit modal keep the dialog open on failure; those
+   * callers show the error inline, so no toast is raised to avoid reporting it twice.
    */
   const runAction = useCallback(
     async <T,>(
@@ -203,8 +204,8 @@ function Workspace({ controls, preferences, setPreferences }: {
       try {
         return await action();
       } catch (e) {
-        notify(`${opts.errorPrefix ?? ""}${String(e)}`, "error");
         if (opts.rethrow) throw e;
+        notify(`${opts.errorPrefix ?? ""}${String(e)}`, "error");
         return undefined;
       } finally {
         setBusy(false);
