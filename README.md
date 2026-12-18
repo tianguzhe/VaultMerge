@@ -31,7 +31,7 @@
 - **不安全 HTTP 检测与一键升级 HTTPS**：自动识别公网明文 `http://` 网址（排除 `localhost`、局域网 RFC1918、Tailscale/CGNAT 与 IPv6 内网），支持单条或全部一键原子升级为 `https://`（自动剥离 `:80` 并去重，支持撤销）。
 
 ### 5. 原生 Bitwarden / Vaultwarden 云端直连同步
-- 可配置任意自托管 Vaultwarden 或官方 Bitwarden 服务器地址，自动 `/identity/accounts/prelogin` 探测 `PBKDF2-SHA256` / `Argon2id` 参数，支持 **2FA 两步验证**、现代单条目独立密钥（`cipher.key`）、Vaultwarden 1.37+ `encryptedFor` 及官方 `uriChecksum` 校验协议（内置缺失 `uriChecksum` 一键批量修复）。
+- 可配置任意自托管 Vaultwarden 或官方 Bitwarden 服务器地址（仅支持 `https://`，拒绝明文 HTTP 及降级重定向），自动 `/identity/accounts/prelogin` 探测 `PBKDF2-SHA256` / `Argon2id` 参数，支持 **2FA 两步验证**、现代单条目独立密钥（`cipher.key`）、Vaultwarden 1.37+ `encryptedFor` 及官方 `uriChecksum` 校验协议（内置缺失 `uriChecksum` 一键批量修复）。
 - **写前安全护栏**：字段级 Before → After Diff 预览 + 数据减少警示 + 写前强制保存加密快照（Unix 权限 `0600`） + 冗余条目默认走回收站（Soft Delete）+ 写入失败自动中止回收站步骤 + 默认折叠的服务器回收站一键恢复（`/restore`）。
 
 ### 6. 密码库时间线与组合搜索

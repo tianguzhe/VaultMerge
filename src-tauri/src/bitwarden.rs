@@ -438,16 +438,20 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("请输入 Bitwarden / Vaultwarden 服务器地址".to_string());
     }
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-        return Err("服务器地址必须以 https:// 或 http:// 开头".to_string());
+    // Plain HTTP would expose the master password hash and bearer tokens on the wire,
+    // so it is rejected even for localhost / LAN servers.
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("服务器地址格式无效: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("服务器地址必须以 https:// 开头（不支持 http 明文连接）".to_string());
     }
-    url::Url::parse(trimmed).map_err(|e| format!("服务器地址格式无效: {e}"))?;
     Ok(trimmed.to_string())
 }
 
 fn build_http_client() -> Result<Client, String> {
     Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        // Also blocks an HTTPS server from redirecting requests down to plain HTTP.
+        .https_only(true)
         .user_agent("VaultMerge/0.1.0")
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
@@ -2595,6 +2599,17 @@ mod tests {
     use super::*;
     use crate::crypto::{derive_master_key, stretch_master_key};
     use crate::parsers::{parse_bitwarden_json_str, parse_csv_str};
+
+    #[test]
+    fn server_url_requires_https() {
+        assert_eq!(
+            normalize_server_url("  HTTPS://vault.example.com/ ").unwrap(),
+            "HTTPS://vault.example.com"
+        );
+        for url in ["http://vault.example.com", "http://localhost:8080", "vault.example.com", "ftp://x"] {
+            assert!(normalize_server_url(url).is_err(), "{url} should be rejected");
+        }
+    }
 
     fn make_test_sym_key() -> SymmetricKey {
         let mk = derive_master_key(
